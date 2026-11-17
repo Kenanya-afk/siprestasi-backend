@@ -21,8 +21,9 @@ class PraditaValueModel extends Model {
             ->where('status', 'submitted')
             ->get()->getResultArray();
 
+        // Hitung rata-rata hanya jika semua 5 penilai sudah submit
         if (count($responses) < 5) {
-            return null; // belum lengkap, jangan hitung dulu
+            return null;
         }
 
         $avg = array_sum(array_column($responses, 'total_score')) / count($responses);

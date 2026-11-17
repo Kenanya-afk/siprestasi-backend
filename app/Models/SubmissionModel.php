@@ -10,7 +10,7 @@ class SubmissionModel extends Model
     protected $primaryKey    = 'sub_id';
     protected $useTimestamps = true;
     protected $allowedFields = [
-        'user_id', 'status',
+        'user_id', 'status', 'form_data',
         'peer_reviewer_1', 'peer_reviewer_2', 'peer_reviewer_3',
         'lecturer_reviewer_1', 'lecturer_reviewer_2',
         'rejection_notes', 'reviewed_by', 'submitted_at',

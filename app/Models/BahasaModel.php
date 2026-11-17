@@ -8,7 +8,7 @@ class BahasaModel extends Model
 {
     protected $table = 'bahasa';
     protected $primaryKey = 'bah_id';
-    protected $allowedFields = ['sub_id', 'bah_cat', 'bah_score', 'bah_file', 'bah_status'];
+    protected $allowedFields = ['sub_id', 'bah_cat', 'bah_score', 'bah_file', 'bah_status', 'catatan'];
 
     public const SCORES = [
         'tinggi'        => 100,

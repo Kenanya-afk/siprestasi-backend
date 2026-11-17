@@ -8,7 +8,7 @@ class OrganisasiModel extends Model
 {
     protected $table = 'organisasi';
     protected $primaryKey = 'org_id';
-    protected $allowedFields = ['sub_id', 'org_cat', 'org_score', 'org_file', 'org_status'];
+    protected $allowedFields = ['sub_id', 'org_cat', 'org_score', 'org_file', 'org_status', 'catatan'];
 
     public const SCORES = [
         'internasional_ketua' => 100,

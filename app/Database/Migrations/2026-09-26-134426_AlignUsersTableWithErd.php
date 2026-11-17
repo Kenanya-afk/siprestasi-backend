@@ -9,10 +9,12 @@ class AlignUsersTableWithErd extends Migration
     public function up()
     {
         // Rename kolom-kolom supaya sesuai ERD
-    $this->db->query('ALTER TABLE users RENAME COLUMN id TO user_id');
-    $this->db->query('ALTER TABLE users RENAME COLUMN nama TO name');
-    $this->db->query('ALTER TABLE users RENAME COLUMN nim TO induk');
-    $this->db->query('ALTER TABLE users RENAME COLUMN no_telp TO contact');
+    // MariaDB bundled with XAMPP does not support the PostgreSQL-style
+    // `RENAME COLUMN ... TO ...` syntax used by the original migration.
+    $this->db->query('ALTER TABLE users CHANGE COLUMN id user_id BIGINT NOT NULL AUTO_INCREMENT');
+    $this->db->query('ALTER TABLE users CHANGE COLUMN nama name VARCHAR(150) NOT NULL');
+    $this->db->query('ALTER TABLE users CHANGE COLUMN nim induk VARCHAR(20) NULL');
+    $this->db->query('ALTER TABLE users CHANGE COLUMN no_telp contact VARCHAR(20) NULL');
 
     // Tambah kolom baru dari ERD yang belum ada
     $this->forge->addColumn('users', [
@@ -39,10 +41,10 @@ class AlignUsersTableWithErd extends Migration
 
     public function down()
     {
-         $this->db->query('ALTER TABLE users RENAME COLUMN user_id TO id');
-    $this->db->query('ALTER TABLE users RENAME COLUMN name TO nama');
-    $this->db->query('ALTER TABLE users RENAME COLUMN induk TO nim');
-    $this->db->query('ALTER TABLE users RENAME COLUMN contact TO no_telp');
+         $this->db->query('ALTER TABLE users CHANGE COLUMN user_id id BIGINT NOT NULL AUTO_INCREMENT');
+    $this->db->query('ALTER TABLE users CHANGE COLUMN name nama VARCHAR(150) NOT NULL');
+    $this->db->query('ALTER TABLE users CHANGE COLUMN induk nim VARCHAR(20) NULL');
+    $this->db->query('ALTER TABLE users CHANGE COLUMN contact no_telp VARCHAR(20) NULL');
 
     $this->forge->dropColumn('users', ['picture', 'year']);
 

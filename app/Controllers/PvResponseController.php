@@ -33,13 +33,17 @@ class PvResponseController extends BaseController
         }
 
         $questions = (new PvQuestionModel())->where('quiz_id', $response['quiz_id'])->findAll();
+        $submission = (new \App\Models\SubmissionModel())->find($response['sub_id']);
+        $student = $submission ? (new \App\Models\UserModel())->find($submission['user_id']) : null;
 
         return $this->response->setJSON([
             'success' => true,
             'data'    => [
-                'role'      => $response['role'],
-                'reviewer'  => $response['reviewer'],
-                'questions' => $questions,
+                'role'         => $response['role'],
+                'reviewer'     => $response['reviewer'],
+                'student_name' => $student['name'] ?? 'Mahasiswa',
+                'student_nim'  => $student['induk'] ?? '-',
+                'questions'    => $questions,
             ],
         ]);
     }

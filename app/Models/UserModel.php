@@ -10,7 +10,8 @@ class UserModel extends Model
     protected $primaryKey       = 'user_id';
     protected $useAutoIncrement = true;
     protected $returnType       = 'array';
-    protected $useSoftDeletes   = false;
+    protected $useSoftDeletes   = true;
+    protected $deletedField    = 'deleted_at';
 
     protected $allowedFields = [
         'name',
@@ -24,6 +25,7 @@ class UserModel extends Model
         'status_verifikasi',
         'role',
         'is_active',
+        'is_kaprodi',
     ];
 
     protected $useTimestamps = true;

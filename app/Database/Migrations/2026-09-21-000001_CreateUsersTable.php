@@ -10,9 +10,7 @@ class CreateUsersTable extends Migration
     {
         $this->forge->addField([
             'id' => [
-                'type'           => 'INT',
-                'constraint'     => 11,
-                'unsigned'       => true,
+                'type'           => 'BIGINT',
                 'auto_increment' => true,
             ],
             'nama' => [

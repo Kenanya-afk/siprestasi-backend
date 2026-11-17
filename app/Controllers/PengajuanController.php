@@ -18,6 +18,32 @@ use App\Models\PvResponseModel;
 
 class PengajuanController extends BaseController
 {
+    private function checkPeriodOpenForRegistration(bool $allowRevision = false): ?string
+    {
+        $periode = (new PeriodeModel())->getCurrent();
+        if (! $periode) {
+            return null;
+        }
+
+        $isClosed = in_array($periode['is_closed'], [true, 't', '1', 1], true);
+        if ($isClosed) {
+            return 'Periode pendaftaran Tahap 1 telah ditutup oleh pengelola.';
+        }
+
+        $today = date('Y-m-d');
+        if (! empty($periode['tanggal_mulai']) && $today < $periode['tanggal_mulai']) {
+            $tglMulai = date('d M Y', strtotime($periode['tanggal_mulai']));
+            return "Pendaftaran belum dibuka. Seleksi baru akan dibuka pada {$tglMulai}.";
+        }
+
+        if (! $allowRevision && ! empty($periode['tanggal_selesai']) && $today > $periode['tanggal_selesai']) {
+            $tglSelesai = date('d M Y', strtotime($periode['tanggal_selesai']));
+            return "Batas waktu pendaftaran telah berakhir pada {$tglSelesai}.";
+        }
+
+        return null;
+    }
+
     /**
      * POST /pengajuan
      * Buat submission baru (status draft) + tarik IPK & SKPI dari master_data.
@@ -25,14 +51,10 @@ class PengajuanController extends BaseController
      */
     public function create()
     {
-        $periodeModel = new PeriodeModel();
-        $periodeModel->closeIfDeadlinePassed();
-        $currentPeriode = $periodeModel->getCurrent();
-
-        if ($currentPeriode && $currentPeriode['is_closed']) {
+        if ($periodError = $this->checkPeriodOpenForRegistration()) {
             return $this->response->setStatusCode(403)->setJSON([
                 'success' => false,
-                'message' => 'Periode pendaftaran sudah ditutup.',
+                'message' => $periodError,
             ]);
         }
 
@@ -55,18 +77,22 @@ class PengajuanController extends BaseController
         }
 
         $master = (new MasterDataModel())->findLatestByInduk($user['induk']);
-        if (! $master) {
-            return $this->response->setStatusCode(404)->setJSON([
-                'success' => false,
-                'message' => 'Data IPK/SKPI kamu belum tersedia. Hubungi Kaprodi.',
-            ]);
-        }
+        // === SEMENTARA: validasi master data IPK/SKPI dinonaktifkan (aktif kembali 30-01) ===
+        // Data IPK/SKPI opsional; jika belum ada dari kaprodi, mahasiswa tetap bisa mendaftar
+        // if (! $master) {
+        //     return $this->response->setStatusCode(404)->setJSON([
+        //         'success' => false,
+        //         'message' => 'Data IPK/SKPI kamu belum tersedia. Hubungi Kaprodi.',
+        //     ]);
+        // }
 
         $ipkModel  = new IpkModel();
         $skpiModel = new SkpiModel();
 
-        $ipkScore  = $ipkModel->convertIpkScore((float) $master['ipk']);
-        $skpiScore = $skpiModel->convertSkpiScore((int) $master['skpi']);
+        $ipkNilai  = $master['ipk'] ?? 0;
+        $skpiNilai = $master['skpi'] ?? 0;
+        $ipkScore  = $master ? $ipkModel->convertIpkScore((float) $master['ipk']) : 0;
+        $skpiScore = $master ? $skpiModel->convertSkpiScore((int) $master['skpi']) : 0;
 
         $db = \Config\Database::connect();
         $db->transStart();
@@ -78,13 +104,13 @@ class PengajuanController extends BaseController
 
         $ipkModel->insert([
             'sub_id'    => $subId,
-            'ipk_nilai' => $master['ipk'],
+            'ipk_nilai' => $ipkNilai,
             'ipk_score' => $ipkScore,
         ]);
 
         $skpiModel->insert([
             'sub_id'     => $subId,
-            'skpi_nilai' => $master['skpi'],
+            'skpi_nilai' => $skpiNilai,
             'skpi_score' => $skpiScore,
         ]);
 
@@ -103,8 +129,8 @@ class PengajuanController extends BaseController
             'data'    => [
                 'sub_id' => $subId,
                 'status' => 'draft',
-                'ipk'    => ['nilai' => $master['ipk'], 'score' => $ipkScore],
-                'skpi'   => ['nilai' => $master['skpi'], 'score' => $skpiScore],
+                'ipk'    => ['nilai' => $ipkNilai, 'score' => $ipkScore],
+                'skpi'   => ['nilai' => $skpiNilai, 'score' => $skpiScore],
             ],
         ]);
     }
@@ -208,9 +234,13 @@ class PengajuanController extends BaseController
         $kategori = $this->request->getPost($catField);
         $score    = $modelClass::SCORES[$kategori];
 
-        $file    = $this->request->getFile($fileField);
-        $newName = $file->getRandomName();
-        $file->move(WRITEPATH . 'uploads/' . $folder, $newName);
+        $file      = $this->request->getFile($fileField);
+        $newName   = $file->getRandomName();
+        $uploadDir = WRITEPATH . 'uploads/' . $folder;
+        if (! is_dir($uploadDir)) {
+            @mkdir($uploadDir, 0775, true);
+        }
+        $file->move($uploadDir, $newName);
 
         $data = [
             'sub_id'             => $submission['sub_id'],
@@ -218,9 +248,10 @@ class PengajuanController extends BaseController
             $prefix . '_score'   => 0, // default 0, nanti dihitung di ScoreResultModel
             $fileField           => $newName,
             $prefix . '_status'  => 'pending',
+            'catatan'            => null,
         ];
 
-                $existing = $model->where('sub_id', $submission['sub_id'])->first();
+        $existing = $model->where('sub_id', $submission['sub_id'])->first();
 
         if ($existing) {
             @unlink(WRITEPATH . 'uploads/' . $folder . '/' . $existing[$fileField]);
@@ -231,6 +262,30 @@ class PengajuanController extends BaseController
 
         $user = (new UserModel())->find($userId);
         $this->validateDocumentWithAi($modelClass, $prefix, $folder, $submission['sub_id'], $kategori, $newName, $user['name'] ?? '');
+
+        // Hitung ulang skor setelah dokumen tersimpan / divalidasi AI
+        (new ScoreResultModel())->calculateAllResults($submission['sub_id']);
+
+        // Cek apakah masih ada dokumen lain yang berstatus 'revisi'
+        $db = \Config\Database::connect();
+        $pres = $db->table('prestasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+        $org  = $db->table('organisasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+        $bah  = $db->table('bahasa')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+
+        $stillHasRevisi = ($pres && $pres['pres_status'] === 'revisi')
+            || ($org && $org['org_status'] === 'revisi')
+            || ($bah && $bah['bah_status'] === 'revisi');
+
+        if (! $stillHasRevisi && ! empty($submission['rejection_notes'])) {
+            // Mahasiswa sudah mengunggah ulang semua dokumen revisi yang diminta!
+            // Reset rejection_notes dan reviewed_by agar status di Admin kembali menjadi "Perlu Ditinjau" (review)
+            (new SubmissionModel())->update($submission['sub_id'], [
+                'rejection_notes' => null,
+                'reviewed_by'     => null,
+                'updated_at'      => date('Y-m-d H:i:s'),
+            ]);
+            (new LogModel())->recordSystemLog((int) $userId, "Mahasiswa mengunggah ulang dokumen revisi untuk pengajuan #{$submission['sub_id']}");
+        }
 
         $docTerbaru = $model->where('sub_id', $submission['sub_id'])->first();
 
@@ -417,18 +472,36 @@ class PengajuanController extends BaseController
             ]);
         }
 
-        if ($submission['status'] !== 'draft') {
+        $db = \Config\Database::connect();
+        $pres = $db->table('prestasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+        $org  = $db->table('organisasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+        $bah  = $db->table('bahasa')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+
+        $hasRevisi = ! empty($submission['rejection_notes'])
+            || ($pres && $pres['pres_status'] === 'revisi')
+            || ($org && $org['org_status'] === 'revisi')
+            || ($bah && $bah['bah_status'] === 'revisi');
+
+        if ($submission['status'] !== 'draft' && ! $hasRevisi) {
             return $this->response->setStatusCode(409)->setJSON([
                 'success' => false,
-                'message' => 'Pengajuan sudah pernah dikirim.',
+                'message' => 'Pengajuan sudah pernah dikirim dan tidak dalam status revisi.',
+            ]);
+        }
+
+        if ($periodError = $this->checkPeriodOpenForRegistration($hasRevisi)) {
+            return $this->response->setStatusCode(403)->setJSON([
+                'success' => false,
+                'message' => $periodError,
             ]);
         }
 
         $errors = [];
-        if (! (new IpkModel())->where('sub_id', $submission['sub_id'])->first()
-            || ! (new SkpiModel())->where('sub_id', $submission['sub_id'])->first()) {
-            $errors[] = 'Data IPK/SKPI belum lengkap.';
-        }
+        // === SEMENTARA: cek IPK/SKPI saat submit dinonaktifkan (aktif kembali 30-01) ===
+        // if (! (new IpkModel())->where('sub_id', $submission['sub_id'])->first()
+        //     || ! (new SkpiModel())->where('sub_id', $submission['sub_id'])->first()) {
+        //     $errors[] = 'Data IPK/SKPI belum lengkap.';
+        // }
 
         if ($errors) {
             return $this->response->setStatusCode(422)->setJSON([
@@ -438,12 +511,24 @@ class PengajuanController extends BaseController
             ]);
         }
 
-        $db = \Config\Database::connect();
         $db->transStart();
 
+        // Bersihkan status revisi pada dokumen jika ada
+        foreach (['prestasi' => 'pres', 'organisasi' => 'org', 'bahasa' => 'bah'] as $table => $prefix) {
+            $doc = $db->table($table)->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+            if ($doc && $doc[$prefix . '_status'] === 'revisi') {
+                $db->table($table)->where($prefix . '_id', $doc[$prefix . '_id'])->update([
+                    $prefix . '_status' => 'pending',
+                    'catatan'           => null,
+                ]);
+            }
+        }
+
         $submissionModel->update($submission['sub_id'], [
-            'status'       => 'submitted',
-            'submitted_at' => date('Y-m-d H:i:s'),
+            'status'          => 'submitted',
+            'rejection_notes' => null,
+            'reviewed_by'     => null,
+            'submitted_at'    => date('Y-m-d H:i:s'),
         ]);
         (new LogModel())->recordLog($submission['sub_id'], $userId, 'submitted');
         
@@ -484,23 +569,43 @@ class PengajuanController extends BaseController
 
         $db = \Config\Database::connect();
 
-                $rows = $db->table('score_result sr')
-            ->select('sr.sub_id, sr.total_score, sr.status, u.name, u.induk, u.year')
+        // Hanya tampilkan mahasiswa yang sudah disetujui (diverifikasi) oleh Admin
+        $rows = $db->table('score_result sr')
+            ->select('sr.sub_id, sr.total_score, sr.status, s.status as sub_status, s.reviewed_by, s.rejection_notes, u.name, u.induk, u.year')
             ->join('submission s', 's.sub_id = sr.sub_id')
             ->join('users u', 'u.user_id = s.user_id')
             ->where('u.year', $angkatan)
+            ->where('u.deleted_at', null)
+            ->where('s.status !=', 'ditolak')
+            ->where('s.status !=', 'draft')
+            ->where('s.rejection_notes', null)
+            ->where('(s.reviewed_by IS NOT NULL OR s.status IN (\'top3\', \'pending_reviewed\', \'ranked\'))', null, false)
             ->orderBy('sr.total_score', 'DESC')
             ->get()
             ->getResultArray();
 
-        foreach ($rows as &$row) {
-            $row['indicator'] = $this->getValidationIndicator((int) $row['sub_id']);
+        $approvedRows = [];
+        foreach ($rows as $row) {
+            $subId = (int) $row['sub_id'];
+            $pres  = $db->table('prestasi')->where('sub_id', $subId)->get()->getRowArray();
+            $org   = $db->table('organisasi')->where('sub_id', $subId)->get()->getRowArray();
+            $bah   = $db->table('bahasa')->where('sub_id', $subId)->get()->getRowArray();
+
+            $hasRevisi = ($pres && $pres['pres_status'] === 'revisi')
+                || ($org && $org['org_status'] === 'revisi')
+                || ($bah && $bah['bah_status'] === 'revisi');
+
+            if ($hasRevisi) {
+                continue;
+            }
+
+            $row['indicator'] = $this->getValidationIndicator($subId);
+            $approvedRows[]   = $row;
         }
-        unset($row); // biar aman, hapus referensi setelah loop
 
         return $this->response->setJSON([
             'success' => true,
-            'data'    => $rows,
+            'data'    => $approvedRows,
         ]);
     }
 
@@ -558,68 +663,710 @@ class PengajuanController extends BaseController
             return;
         }
 
-        $verdict = 'ragu';
+        // Jalankan validasi AI di background agar proses upload & kirim pengajuan mahasiswa instan (<100ms)
+        $sparkPath      = escapeshellarg(ROOTPATH . 'spark');
+        $argModelClass  = escapeshellarg($modelClass);
+        $argPrefix      = escapeshellarg($prefix);
+        $argFolder      = escapeshellarg($folder);
+        $argSubId       = escapeshellarg((string) $subId);
+        $argKategori    = escapeshellarg($kategori);
+        $argFileName    = escapeshellarg($fileName);
+        $argNama        = escapeshellarg($namaMahasiswa);
+
+        $cmd = "php {$sparkPath} ai:validate {$argModelClass} {$argPrefix} {$argFolder} {$argSubId} {$argKategori} {$argFileName} {$argNama}";
+
+        $dispatched = false;
         try {
-            $url = env('aiService.baseUrl') . '/verify-certificate';
-            
-            // Siapkan data multipart menggunakan CURLFile asli PHP
-            $postData = [
-                'file'     => new \CURLFile($filePath, mime_content_type($filePath) ?: 'application/octet-stream', $fileName),
-                'nama'     => $namaMahasiswa,
-                'kategori' => $kategori,
-                'tipe'     => $folder,
-            ];
-
-            $ch = curl_init();
-            curl_setopt($ch, CURLOPT_URL, $url);
-            curl_setopt($ch, CURLOPT_POST, true);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $postData);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_TIMEOUT, 60);
-            curl_setopt($ch, CURLOPT_HTTPHEADER, [
-                'x-internal-key: ' . env('aiService.internalKey')
-            ]);
-
-            $responseBody = curl_exec($ch);
-            $httpCode     = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $curlError    = curl_error($ch);
-            curl_close($ch);
-
-            if ($curlError) {
-                log_message('error', 'Gagal menghubungi AI service (cURL error): ' . $curlError);
-            } elseif ($httpCode !== 200) {
-                log_message('error', 'AI Service Error Response (HTTP ' . $httpCode . '): ' . $responseBody);
+            if (strtoupper(substr(PHP_OS, 0, 3)) === 'WIN') {
+                if (function_exists('popen') && function_exists('pclose')) {
+                    @pclose(@popen("start /B " . $cmd . " > nul 2>&1", 'r'));
+                    $dispatched = true;
+                }
             } else {
-                $hasil   = json_decode($responseBody, true);
-                $verdict = $hasil['verdict'] ?? 'ragu';
+                if (function_exists('exec')) {
+                    @exec($cmd . ' > /dev/null 2>&1 &');
+                    $dispatched = true;
+                }
             }
-        } catch (\Exception $e) {
-            log_message('error', 'Gagal menghubungi AI service (Exception): ' . $e->getMessage());
+        } catch (\Throwable $e) {
+            log_message('error', 'AI background CLI fallback: ' . $e->getMessage());
         }
 
-        $model = new $modelClass();
-        $doc   = $model->where('sub_id', $subId)->first();
-        if (! $doc) {
-            return;
-        }
+        // Fallback langsung via cURL jika exec/popen dinonaktifkan di hosting
+        if (! $dispatched && function_exists('curl_init') && env('aiService.baseUrl')) {
+            try {
+                $url = rtrim((string) env('aiService.baseUrl'), '/') . '/verify-certificate';
+                $postData = [
+                    'file'     => new \CURLFile($filePath, mime_content_type($filePath) ?: 'application/octet-stream', $fileName),
+                    'nama'     => $namaMahasiswa,
+                    'kategori' => $kategori,
+                    'tipe'     => $folder,
+                ];
+                $ch = curl_init();
+                curl_setopt($ch, CURLOPT_URL, $url);
+                curl_setopt($ch, CURLOPT_POST, true);
+                curl_setopt($ch, CURLOPT_POSTFIELDS, $postData);
+                curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+                curl_setopt($ch, CURLOPT_TIMEOUT, 25);
+                curl_setopt($ch, CURLOPT_HTTPHEADER, [
+                    'x-internal-key: ' . env('aiService.internalKey'),
+                ]);
+                $responseBody = curl_exec($ch);
+                $httpCode     = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                curl_close($ch);
 
-        if ($verdict === 'sesuai') {
-            $model->update(
-                $doc[$prefix . '_id'], 
-                [
-                    $prefix . '_status' => 'verified',
-                    $prefix . '_score'  => $modelClass::SCORES[$kategori] ?? 0,
-                ]
-            );
-        } elseif ($verdict === 'tidak_sesuai') {
-            $model->update($doc[$prefix . '_id'], [
-                $prefix . '_status' => 'revisi',
-                $prefix . '_score'  => 0,
-            ]);
+                if ($httpCode === 200 && $responseBody) {
+                    $hasil   = json_decode((string) $responseBody, true);
+                    $verdict = $hasil['verdict'] ?? 'ragu';
+                    $model   = new $modelClass();
+                    $doc     = $model->where('sub_id', $subId)->first();
+                    if ($doc) {
+                        if ($verdict === 'sesuai') {
+                            $model->update($doc[$prefix . '_id'], [
+                                $prefix . '_status' => 'verified',
+                                $prefix . '_score'  => $modelClass::SCORES[$kategori] ?? 0,
+                            ]);
+                        } elseif ($verdict === 'tidak_sesuai') {
+                            $model->update($doc[$prefix . '_id'], [
+                                $prefix . '_status' => 'revisi',
+                                $prefix . '_score'  => 0,
+                            ]);
+                        }
+                        (new ScoreResultModel())->calculateAllResults($subId);
+                    }
+                }
+            } catch (\Throwable $e) {
+                log_message('error', 'AI direct validation error: ' . $e->getMessage());
+            }
         }
-        // 'ragu' -> tetap pending, skor tetap 0, nunggu admin
-
-        (new ScoreResultModel())->calculateAllResults($subId);
     }
 
+    /**
+     * GET /admin/pengajuan
+     * Filter: auth:admin,superadmin
+     */
+    public function indexAdmin()
+    {
+        $db = \Config\Database::connect();
+        $year = $this->request->getGet('year');
+        $status = $this->request->getGet('status');
+        $q = trim((string) $this->request->getGet('q'));
+
+        $builder = $db->table('submission s')
+            ->select('s.sub_id, s.user_id, s.status, s.rejection_notes, s.reviewed_by, s.form_data, s.created_at, s.submitted_at, u.name, u.induk, u.year, u.email, sr.total_score, sr.status as score_status')
+            ->join('users u', 'u.user_id = s.user_id')
+            ->join('score_result sr', 'sr.sub_id = s.sub_id', 'left')
+            ->where('s.status !=', 'draft')
+            ->where('u.deleted_at', null);
+
+        if ($year && $year !== 'Semua') {
+            $builder->where('u.year', $year);
+        }
+        if ($q !== '') {
+            $builder->groupStart()
+                ->like('u.name', $q, 'both', null, true)
+                ->orLike('u.induk', $q, 'both', null, true)
+                ->groupEnd();
+        }
+
+        $allRows = $builder->orderBy('s.submitted_at', 'DESC')->get()->getResultArray();
+
+        $prestasiDocs = $db->table('prestasi')->get()->getResultArray();
+        $organisasiDocs = $db->table('organisasi')->get()->getResultArray();
+        $bahasaDocs = $db->table('bahasa')->get()->getResultArray();
+        $ipkDocs = $db->table('ipk')->get()->getResultArray();
+        $skpiDocs = $db->table('skpi')->get()->getResultArray();
+
+        $presBySub = []; foreach ($prestasiDocs as $p) $presBySub[$p['sub_id']] = $p;
+        $orgBySub = []; foreach ($organisasiDocs as $o) $orgBySub[$o['sub_id']] = $o;
+        $bahBySub = []; foreach ($bahasaDocs as $b) $bahBySub[$b['sub_id']] = $b;
+        $ipkBySub = []; foreach ($ipkDocs as $i) $ipkBySub[$i['sub_id']] = $i;
+        $skpiBySub = []; foreach ($skpiDocs as $s) $skpiBySub[$s['sub_id']] = $s;
+
+        $stats = [
+            'total' => count($allRows),
+            'perlu_ditinjau' => 0,
+            'perlu_revisi' => 0,
+            'disetujui' => 0,
+        ];
+
+        $mapped = [];
+        foreach ($allRows as $row) {
+            $subId = (int) $row['sub_id'];
+            $pres = $presBySub[$subId] ?? null;
+            $org = $orgBySub[$subId] ?? null;
+            $bah = $bahBySub[$subId] ?? null;
+            $ipk = $ipkBySub[$subId] ?? null;
+            $skpi = $skpiBySub[$subId] ?? null;
+
+            $uploadedCount = ($ipk ? 1 : 0) + ($skpi ? 1 : 0) + ($pres ? 1 : 0) + ($org ? 1 : 0) + ($bah ? 1 : 0);
+            $completeness = "{$uploadedCount}/5 Lengkap";
+
+            $hasRevisi = ! empty($row['rejection_notes'])
+                || ($pres && $pres['pres_status'] === 'revisi')
+                || ($org && $org['org_status'] === 'revisi')
+                || ($bah && $bah['bah_status'] === 'revisi');
+
+            $allVerified = (! $hasRevisi && $row['status'] !== 'ditolak') && (
+                ! empty($row['reviewed_by'])
+                || in_array($row['status'], ['top3', 'pending_reviewed', 'ranked'], true)
+            );
+
+            if ($row['status'] === 'top3' || $row['status'] === 'ranked' || $allVerified) {
+                $statusLabel = 'Disetujui';
+                $statusType = 'approved';
+                $action = 'Lihat Detail';
+                $actionType = 'detail';
+                $stats['disetujui']++;
+            } elseif ($hasRevisi) {
+                $statusLabel = 'Perlu Revisi';
+                $statusType = 'revision';
+                $action = 'Tinjau Revisi';
+                $actionType = 'revisi';
+                $stats['perlu_revisi']++;
+            } elseif ($row['status'] === 'ditolak') {
+                $statusLabel = 'Ditolak';
+                $statusType = 'rejected';
+                $action = 'Lihat Detail';
+                $actionType = 'detail';
+            } else {
+                $statusLabel = 'Perlu Ditinjau';
+                $statusType = 'review';
+                $action = 'Verifikasi Pengajuan';
+                $actionType = 'verify';
+                $stats['perlu_ditinjau']++;
+            }
+
+            if ($status && $status !== 'Semua Status' && $status !== 'all') {
+                if (strtolower($status) !== strtolower($statusLabel)) {
+                    continue;
+                }
+            }
+
+            $dateStr = $row['submitted_at'] ?: $row['created_at'];
+            $timestamp = strtotime((string) $dateStr);
+            $formattedDate = $timestamp ? date('d M Y, H:i', $timestamp) : '-';
+
+            $parts = explode(' ', trim($row['name']));
+            $initials = strtoupper(substr($parts[0] ?? 'M', 0, 1) . substr($parts[1] ?? '', 0, 1));
+
+            $mapped[] = [
+                'sub_id'           => $subId,
+                'nim'              => $row['induk'],
+                'name'             => $row['name'],
+                'email'            => $row['email'],
+                'initials'         => $initials,
+                'prodi'            => 'S1 Informatika',
+                'angkatan'         => $row['year'],
+                'kelengkapan'      => $completeness,
+                'completenessType' => $uploadedCount === 5 ? 'complete' : 'incomplete',
+                'status'           => $statusLabel,
+                'statusType'       => $statusType,
+                'tanggal'          => $formattedDate,
+                'action'           => $action,
+                'actionType'       => $actionType,
+                'total_score'      => $row['total_score'],
+            ];
+        }
+
+        return $this->response->setJSON([
+            'success' => true,
+            'data'    => $mapped,
+            'stats'   => $stats,
+            'periode' => (new PeriodeModel())->ensureCurrent(),
+        ]);
+    }
+
+    /**
+     * GET /admin/pengajuan/{subIdOrNim}
+     * Filter: auth:admin,superadmin
+     */
+    public function detailAdmin($idOrNim)
+    {
+        $db = \Config\Database::connect();
+        $builder = $db->table('submission s')
+            ->select('s.*, u.name, u.induk, u.year, u.email, u.contact, u.picture, sr.ipk_result, sr.skpi_result, sr.pres_result, sr.org_result, sr.bah_result, sr.pv_result, sr.total_score')
+            ->join('users u', 'u.user_id = s.user_id')
+            ->join('score_result sr', 'sr.sub_id = s.sub_id', 'left');
+
+        if (is_numeric($idOrNim) && strlen((string) $idOrNim) < 6) {
+            $builder->where('s.sub_id', (int) $idOrNim);
+        } else {
+            $builder->where('u.induk', (string) $idOrNim);
+        }
+
+        $row = $builder->get()->getRowArray();
+        if (! $row) {
+            return $this->response->setStatusCode(404)->setJSON([
+                'success' => false,
+                'message' => 'Pengajuan tidak ditemukan.',
+            ]);
+        }
+
+        $subId = (int) $row['sub_id'];
+        $docs = [
+            'ipk'        => $db->table('ipk')->where('sub_id', $subId)->get()->getRowArray(),
+            'skpi'       => $db->table('skpi')->where('sub_id', $subId)->get()->getRowArray(),
+            'prestasi'   => $db->table('prestasi')->where('sub_id', $subId)->get()->getRowArray(),
+            'organisasi' => $db->table('organisasi')->where('sub_id', $subId)->get()->getRowArray(),
+            'bahasa'     => $db->table('bahasa')->where('sub_id', $subId)->get()->getRowArray(),
+        ];
+
+        foreach (['prestasi', 'organisasi', 'bahasa'] as $cat) {
+            $prefix = ['prestasi' => 'pres', 'organisasi' => 'org', 'bahasa' => 'bah'][$cat];
+            if ($docs[$cat] && ! empty($docs[$cat][$prefix . '_file'])) {
+                $docs[$cat]['file_url'] = "/api/admin/document/{$subId}/{$cat}";
+            }
+        }
+
+        $formData = $row['form_data'] ? json_decode($row['form_data'], true) : [];
+
+        $pvResponses = $db->table('pv_responses')->where('sub_id', $subId)->get()->getResultArray();
+        $lecturers = [];
+        if ($row['lecturer_reviewer_1']) {
+            $u = (new UserModel())->select('user_id, name, email, is_kaprodi')->find($row['lecturer_reviewer_1']);
+            if ($u) $lecturers[] = $u;
+        }
+        if ($row['lecturer_reviewer_2']) {
+            $u = (new UserModel())->select('user_id, name, email, is_kaprodi')->find($row['lecturer_reviewer_2']);
+            if ($u) $lecturers[] = $u;
+        }
+
+        $parts = explode(' ', trim($row['name']));
+        $initials = strtoupper(substr($parts[0] ?? 'M', 0, 1) . substr($parts[1] ?? '', 0, 1));
+
+        $pres = $docs['prestasi'];
+        $org  = $docs['organisasi'];
+        $bah  = $docs['bahasa'];
+        $hasRevisi = ! empty($row['rejection_notes'])
+            || ($pres && $pres['pres_status'] === 'revisi')
+            || ($org && $org['org_status'] === 'revisi')
+            || ($bah && $bah['bah_status'] === 'revisi');
+        $isStage1Approved = (! $hasRevisi && $row['status'] !== 'ditolak') && (
+            ! empty($row['reviewed_by'])
+            || in_array($row['status'], ['top3', 'pending_reviewed', 'ranked'], true)
+        );
+
+        return $this->response->setJSON([
+            'success' => true,
+            'data'    => [
+                'sub_id'             => $subId,
+                'user_id'            => (int) $row['user_id'],
+                'name'               => $row['name'],
+                'nim'                => $row['induk'],
+                'email'              => $row['email'],
+                'contact'            => $row['contact'],
+                'initials'           => $initials,
+                'prodi'              => 'S1 Informatika',
+                'angkatan'           => $row['year'],
+                'status'             => $row['status'],
+                'is_stage1_approved' => $isStage1Approved,
+                'has_revisi'         => $hasRevisi,
+                'notes'              => $row['rejection_notes'] ?? null,
+                'submitted_at'       => $row['submitted_at'],
+                'form_data'    => $formData,
+                'documents'    => $docs,
+                'score'        => [
+                    'ipk'         => $row['ipk_result'],
+                    'skpi'        => $row['skpi_result'],
+                    'prestasi'    => $row['pres_result'],
+                    'organisasi'  => $row['org_result'],
+                    'bahasa'      => $row['bah_result'],
+                    'pv'          => $row['pv_result'],
+                    'total_score' => $row['total_score'],
+                ],
+                'reviewers'    => [
+                    'peer_1'      => $row['peer_reviewer_1'],
+                    'peer_2'      => $row['peer_reviewer_2'],
+                    'peer_3'      => $row['peer_reviewer_3'],
+                    'lecturers'   => $lecturers,
+                    'responses'   => $pvResponses,
+                ],
+            ],
+        ]);
+    }
+
+    /**
+     * GET /admin/document/{subId}/{category}
+     * Filter: auth:admin,superadmin
+     */
+    public function downloadDocumentAdmin($subIdOrNim, string $category)
+    {
+        $prefix = ['prestasi' => 'pres', 'organisasi' => 'org', 'bahasa' => 'bah'][$category] ?? null;
+        if (! $prefix) {
+            return $this->response->setStatusCode(404)->setJSON(['success' => false, 'message' => 'Kategori tidak valid.']);
+        }
+
+        $db = db_connect();
+        $subId = (int) $subIdOrNim;
+        if (strlen((string) $subIdOrNim) >= 6) {
+            $u = $db->table('users')->where('induk', (string) $subIdOrNim)->get()->getRowArray();
+            if ($u) {
+                $s = $db->table('submission')->where('user_id', $u['user_id'])->orderBy('sub_id', 'DESC')->get()->getRowArray();
+                if ($s) {
+                    $subId = (int) $s['sub_id'];
+                }
+            }
+        }
+
+        $doc = $db->table($category)->where('sub_id', $subId)->get()->getRowArray();
+        $name = $doc[$prefix . '_file'] ?? '';
+        $path = WRITEPATH . 'uploads/' . $category . '/' . basename($name);
+
+        if (! $name || ! is_file($path)) {
+            return $this->response->setStatusCode(404)->setJSON(['success' => false, 'message' => 'Dokumen tidak ditemukan di server.']);
+        }
+
+        $mime = mime_content_type($path) ?: 'application/pdf';
+        return $this->response
+            ->setHeader('Content-Type', $mime)
+            ->setHeader('Content-Disposition', 'inline; filename="' . basename($name) . '"')
+            ->setBody(file_get_contents($path));
+    }
+
+    /**
+     * PUT /admin/pengajuan/{subId}/status
+     * Body: { "status": "approved_tahap1|revisi|pending_reviewed|top3|ditolak", "notes": "..." }
+     * Filter: auth:admin,superadmin
+     */
+    public function updateStatusAdmin(int $subId)
+    {
+        $submissionModel = new SubmissionModel();
+        $submission = $submissionModel->find($subId);
+        if (! $submission) {
+            return $this->response->setStatusCode(404)->setJSON(['success' => false, 'message' => 'Pengajuan tidak ditemukan.']);
+        }
+
+        $input = $this->request->getJSON(true) ?? [];
+        $status = $input['status'] ?? null;
+        $allowed = ['draft', 'submitted', 'approved_tahap1', 'revisi', 'pending_reviewed', 'top3', 'ranked', 'ditolak'];
+        if (! in_array($status, $allowed, true)) {
+            return $this->response->setStatusCode(422)->setJSON(['success' => false, 'message' => 'Status tidak valid.']);
+        }
+
+        $kategoriMap = [
+            'prestasi'   => ['model' => PrestasiModel::class, 'prefix' => 'pres'],
+            'organisasi' => ['model' => OrganisasiModel::class, 'prefix' => 'org'],
+            'bahasa'     => ['model' => BahasaModel::class, 'prefix' => 'bah'],
+        ];
+
+        $notes = $input['notes'] ?? null;
+
+        if ($status === 'approved_tahap1') {
+            // Setujui berkas Tahap 1 TANPA membuka Pradita Value (status tetap 'submitted' hingga periode Tahap 1 ditutup)
+            foreach ($kategoriMap as $cfg) {
+                $modelClass = $cfg['model'];
+                $prefix     = $cfg['prefix'];
+                $model      = new $modelClass();
+                $doc        = $model->where('sub_id', $subId)->first();
+                if ($doc) {
+                    $score = $modelClass::SCORES[$doc[$prefix . '_cat']] ?? 0;
+                    $model->update($doc[$prefix . '_id'], [
+                        $prefix . '_status' => 'verified',
+                        $prefix . '_score'  => $score,
+                        'catatan'           => null,
+                    ]);
+                }
+            }
+
+            (new ScoreResultModel())->calculateAllResults($subId);
+
+            $periode  = (new PeriodeModel())->ensureCurrent();
+            $isClosed = ! empty($periode['is_closed']);
+
+            // Selama periode Tahap 1 belum ditutup, jangan pernah ubah ke 'top3'
+            $targetStatus = in_array($submission['status'], ['pending_reviewed', 'ranked'], true)
+                ? $submission['status']
+                : 'submitted';
+
+            $submissionModel->update($subId, [
+                'status'          => $targetStatus,
+                'reviewed_by'     => session()->get('user_id'),
+                'rejection_notes' => null,
+            ]);
+
+            // Jika periode sudah ditutup sebelumnya, rekalkulasi Top 3
+            if ($isClosed) {
+                (new PeriodeModel())->closePeriodNow();
+            } else {
+                // Kirim email notifikasi bahwa berkas Tahap 1 telah disetujui / diverifikasi
+                try {
+                    $user = (new UserModel())->find($submission['user_id']);
+                    $db   = \Config\Database::connect();
+                    $sr   = $db->table('score_result')->where('sub_id', $subId)->get()->getRowArray();
+                    if ($user && ! empty($user['email'])) {
+                        (new \App\Libraries\OtpMailer())->sendStage1ApprovedNotice(
+                            (string) $user['email'],
+                            (string) $user['name'],
+                            (float) ($sr['total_score'] ?? 0)
+                        );
+                    }
+                } catch (\Throwable $e) {
+                    log_message('error', 'Gagal kirim email verifikasi Tahap 1: ' . $e->getMessage());
+                }
+            }
+
+            (new LogModel())->recordSystemLog((int) session()->get('user_id'), "Setujui verifikasi Tahap 1 pengajuan #{$subId}");
+
+            return $this->response->setJSON([
+                'success' => true,
+                'message' => 'Berkas pengajuan Tahap 1 berhasil disetujui.',
+                'data'    => ['sub_id' => $subId, 'status' => $targetStatus],
+            ]);
+        }
+
+        if ($status === 'revisi') {
+            $catatanRevisi    = $notes ?: 'Periksa kembali kelengkapan dokumen pengajuan.';
+            $rawCategories    = $input['categories'] ?? [];
+            $targetCategories = ! empty($rawCategories) && is_array($rawCategories)
+                ? $rawCategories
+                : array_keys($kategoriMap);
+
+            $catLabels = [
+                'prestasi'   => 'Prestasi & Penghargaan',
+                'organisasi' => 'Pengalaman Organisasi',
+                'bahasa'     => 'Kemampuan Bahasa Asing',
+            ];
+            $revisedLabels = [];
+
+            foreach ($kategoriMap as $catKey => $cfg) {
+                $modelClass = $cfg['model'];
+                $prefix     = $cfg['prefix'];
+                $catField   = $prefix . '_cat';
+                $model      = new $modelClass();
+                $doc        = $model->where('sub_id', $subId)->first();
+                if ($doc) {
+                    if (in_array($catKey, $targetCategories, true)) {
+                        $model->update($doc[$prefix . '_id'], [
+                            $prefix . '_status' => 'revisi',
+                            $prefix . '_score'  => 0,
+                            'catatan'           => $catatanRevisi,
+                        ]);
+                        $revisedLabels[] = $catLabels[$catKey] ?? ucfirst($catKey);
+                    } else {
+                        // Dokumen ini tidak diminta revisi (tetap valid / diverifikasi)
+                        if ($doc[$prefix . '_status'] !== 'verified') {
+                            $score = $modelClass::SCORES[$doc[$catField]] ?? 0;
+                            $model->update($doc[$prefix . '_id'], [
+                                $prefix . '_status' => 'verified',
+                                $prefix . '_score'  => $score,
+                                'catatan'           => null,
+                            ]);
+                        }
+                    }
+                }
+            }
+
+            (new ScoreResultModel())->calculateAllResults($subId);
+
+            $submissionModel->update($subId, [
+                'status'          => 'submitted',
+                'rejection_notes' => $catatanRevisi,
+                'reviewed_by'     => session()->get('user_id'),
+            ]);
+
+            // Kirim email notifikasi bahwa berkas Tahap 1 perlu direvisi
+            try {
+                $user = (new UserModel())->find($submission['user_id']);
+                if ($user && ! empty($user['email'])) {
+                    (new \App\Libraries\OtpMailer())->sendStage1RevisionNotice(
+                        (string) $user['email'],
+                        (string) $user['name'],
+                        $catatanRevisi,
+                        $revisedLabels
+                    );
+                }
+            } catch (\Throwable $e) {
+                log_message('error', 'Gagal kirim email revisi Tahap 1: ' . $e->getMessage());
+            }
+
+            $logDetail = count($revisedLabels) > 0 ? ' (' . implode(', ', $revisedLabels) . ')' : '';
+            (new LogModel())->recordSystemLog((int) session()->get('user_id'), "Minta revisi pengajuan #{$subId}{$logDetail}");
+
+            return $this->response->setJSON([
+                'success' => true,
+                'message' => 'Permintaan revisi berhasil dikirim ke mahasiswa.',
+                'data'    => [
+                    'sub_id'     => $subId,
+                    'status'     => 'revisi',
+                    'categories' => $revisedLabels,
+                ],
+            ]);
+        }
+
+        $updateData = ['status' => $status];
+        if (isset($input['notes'])) {
+            $updateData['rejection_notes'] = $input['notes'];
+        }
+        $updateData['reviewed_by'] = session()->get('user_id');
+
+        $submissionModel->update($subId, $updateData);
+
+        (new LogModel())->recordSystemLog((int) session()->get('user_id'), "Ubah status pengajuan #{$subId} menjadi {$status}");
+
+        return $this->response->setJSON([
+            'success' => true,
+            'message' => 'Status pengajuan berhasil diperbarui.',
+            'data'    => ['sub_id' => $subId, 'status' => $status],
+        ]);
+    }
+
+    /**
+     * GET /admin/pradita-value
+     * Filter: auth:admin,superadmin
+     */
+    public function praditaValueAdmin()
+    {
+        $db = \Config\Database::connect();
+        $rows = $db->table('submission s')
+            ->select('s.*, u.name, u.induk, u.year, u.email, sr.total_score, sr.pv_result, sr.pres_result, sr.org_result, sr.bah_result')
+            ->join('users u', 'u.user_id = s.user_id')
+            ->join('score_result sr', 'sr.sub_id = s.sub_id', 'left')
+            ->whereIn('s.status', ['top3', 'ranked', 'pending_reviewed'])
+            ->where('u.deleted_at', null)
+            ->orderBy('u.year', 'ASC')
+            ->orderBy('sr.total_score', 'DESC')
+            ->get()
+            ->getResultArray();
+
+        $allResponses = $db->table('pv_responses')->get()->getResultArray();
+        $respBySub = [];
+        foreach ($allResponses as $r) {
+            $respBySub[$r['sub_id']][] = $r;
+        }
+
+        $users = (new UserModel())->findAll();
+        $userMap = [];
+        foreach ($users as $u) {
+            $userMap[$u['user_id']] = $u;
+        }
+
+        $finalists = [];
+        $rankByYear = [];
+
+        foreach ($rows as $row) {
+            $subId = (int) $row['sub_id'];
+            $yr = $row['year'];
+            $rankByYear[$yr] = ($rankByYear[$yr] ?? 0) + 1;
+            $rank = $rankByYear[$yr];
+
+            if ($rank > 3) {
+                continue; // Hanya Top 3 dari setiap angkatan yang masuk finalis Pradita Value
+            }
+
+            $parts = explode(' ', trim($row['name']));
+            $initials = strtoupper(substr($parts[0] ?? 'M', 0, 1) . substr($parts[1] ?? '', 0, 1));
+
+            $responses = $respBySub[$subId] ?? [];
+            $sentCount = count($responses);
+            $submittedCount = count(array_filter($responses, fn($r) => $r['status'] === 'submitted'));
+
+            $peersCount = ($row['peer_reviewer_1'] ? 1 : 0) + ($row['peer_reviewer_2'] ? 1 : 0) + ($row['peer_reviewer_3'] ? 1 : 0);
+            $lecturerCount = ($row['lecturer_reviewer_1'] ? 1 : 0) + ($row['lecturer_reviewer_2'] ? 1 : 0);
+
+            if ($submittedCount >= 5 && $sentCount >= 5) {
+                $status = 'Selesai';
+                $statusType = 'completed';
+            } elseif ($sentCount > 0) {
+                $status = 'Penilaian Berlangsung';
+                $statusType = 'progress';
+            } elseif ($peersCount === 3 && $lecturerCount === 2) {
+                $status = 'Siap Dikirim';
+                $statusType = 'ready';
+            } else {
+                $status = 'Menunggu Data Rekan Sejawat';
+                $statusType = 'waiting';
+            }
+
+            $kaprodi = $userMap[$row['lecturer_reviewer_1']] ?? null;
+            $dosen2 = $userMap[$row['lecturer_reviewer_2']] ?? null;
+
+            $finalists[] = [
+                'sub_id'         => $subId,
+                'id'             => $subId,
+                'rank'           => $rank,
+                'initials'       => $initials,
+                'name'           => $row['name'],
+                'nim'            => $row['induk'],
+                'prodi'          => 'S1 Informatika',
+                'angkatan'       => $row['year'],
+                'tahap1'         => (float) (($row['pres_result'] ?? 0) + ($row['org_result'] ?? 0) + ($row['bah_result'] ?? 0)),
+                'pv_result'      => $row['pv_result'] !== null ? (float) $row['pv_result'] : null,
+                'peers'          => $peersCount,
+                'lecturers'      => $lecturerCount,
+                'formsSent'      => $sentCount,
+                'responses'      => $submittedCount,
+                'status'         => $status,
+                'statusType'     => $statusType,
+                'kaprodi'        => $kaprodi ? ['id' => $kaprodi['user_id'], 'name' => $kaprodi['name'], 'email' => $kaprodi['email']] : null,
+                'dosen2'         => $dosen2 ? ['id' => $dosen2['user_id'], 'name' => $dosen2['name'], 'email' => $dosen2['email']] : null,
+                'peer1'          => $row['peer_reviewer_1'],
+                'peer2'          => $row['peer_reviewer_2'],
+                'peer3'          => $row['peer_reviewer_3'],
+                'evaluators'     => $responses,
+            ];
+        }
+
+        return $this->response->setJSON([
+            'success' => true,
+            'data'    => $finalists,
+            'periode' => (new PeriodeModel())->ensureCurrent(),
+        ]);
+    }
+
+    /**
+     * POST /admin/pengajuan/{subId}/pv-send
+     * Filter: auth:admin,superadmin
+     */
+    public function sendPvAdmin(int $subId)
+    {
+        $this->dispatchQuestionnairesIfReady($subId);
+
+        $db         = \Config\Database::connect();
+        $responses  = $db->table('pv_responses')->where('sub_id', $subId)->get()->getResultArray();
+        $submission = (new SubmissionModel())->find($subId);
+        $student    = (new UserModel())->find($submission['user_id'] ?? 0);
+        $mailer     = new \App\Libraries\PvMailer();
+
+        $sentCount = 0;
+        foreach ($responses as $resp) {
+            if ($resp['status'] === 'pending') {
+                $ok = $mailer->sendEvaluatorLink(
+                    $resp['reviewer'],
+                    $resp['role'],
+                    $student['name'] ?? 'Mahasiswa',
+                    $resp['token']
+                );
+                if ($ok) {
+                    $sentCount++;
+                }
+            }
+        }
+
+        return $this->response->setJSON([
+            'success'    => true,
+            'message'    => "Form Pradita Value berhasil dikirim ({$sentCount} email terkirim).",
+            'sent_count' => $sentCount,
+        ]);
+    }
+
+    /**
+     * GET /admin/dosen
+     * Filter: auth:admin,superadmin
+     */
+    public function listDosen()
+    {
+        $dosen = (new UserModel())
+            ->select('user_id, name, email, is_kaprodi')
+            ->where('role', 'dosen')
+            ->where('is_active', true)
+            ->where('deleted_at', null)
+            ->findAll();
+
+        return $this->response->setJSON([
+            'success' => true,
+            'data'    => $dosen,
+        ]);
+    }
 }
+
