@@ -193,9 +193,49 @@ class PengajuanController extends BaseController
         return $this->saveCategoryUpload(BahasaModel::class, 'bah', 'bahasa', 'Sertifikat bahasa');
     }
 
+    private function categoryConfig(string $category): ?array
+    {
+        $map = [
+            'prestasi'   => [PrestasiModel::class, 'pres', 'prestasi', 'Prestasi'],
+            'organisasi' => [OrganisasiModel::class, 'org', 'organisasi', 'Organisasi'],
+            'bahasa'     => [BahasaModel::class, 'bah', 'bahasa', 'Sertifikat bahasa'],
+        ];
+
+        return $map[$category] ?? null;
+    }
+
+    private function stageDir(int $userId, string $txId): ?string
+    {
+        if (! preg_match('/^[a-zA-Z0-9_-]{8,64}$/', $txId)) {
+            return null;
+        }
+
+        return WRITEPATH . 'uploads/_staging/' . $userId . '/' . $txId;
+    }
+
+    private function removeDir(string $dir): void
+    {
+        if (! is_dir($dir)) {
+            return;
+        }
+
+        foreach (scandir($dir) ?: [] as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            $path = $dir . '/' . $entry;
+            if (is_dir($path)) {
+                $this->removeDir($path);
+            } elseif (is_file($path)) {
+                @unlink($path);
+            }
+        }
+        @rmdir($dir);
+    }
+
     private function saveCategoryUpload(string $modelClass, string $prefix, string $folder, string $label)
     {
-        $userId     = session()->get('user_id');
+        $userId     = (int) session()->get('user_id');
         $submission = (new SubmissionModel())->findActiveByUser($userId);
 
         if (! $submission) {
@@ -232,7 +272,6 @@ class PengajuanController extends BaseController
 
         $model    = new $modelClass();
         $kategori = $this->request->getPost($catField);
-        $score    = $modelClass::SCORES[$kategori];
 
         $file      = $this->request->getFile($fileField);
         $newName   = $file->getRandomName();
@@ -241,6 +280,7 @@ class PengajuanController extends BaseController
             @mkdir($uploadDir, 0775, true);
         }
         $file->move($uploadDir, $newName);
+        $newFilePath = $uploadDir . '/' . $newName;
 
         $data = [
             'sub_id'             => $submission['sub_id'],
@@ -251,41 +291,64 @@ class PengajuanController extends BaseController
             'catatan'            => null,
         ];
 
-        $existing = $model->where('sub_id', $submission['sub_id'])->first();
+        $db          = \Config\Database::connect();
+        $existing    = $model->where('sub_id', $submission['sub_id'])->first();
+        $oldFilePath = ($existing && ! empty($existing[$fileField]))
+            ? WRITEPATH . 'uploads/' . $folder . '/' . basename((string) $existing[$fileField])
+            : null;
 
-        if ($existing) {
-            @unlink(WRITEPATH . 'uploads/' . $folder . '/' . $existing[$fileField]);
-            $model->update($existing[$prefix . '_id'], $data);
-        } else {
-            $model->insert($data);
+        try {
+            $db->transBegin();
+
+            if ($existing) {
+                $model->update($existing[$prefix . '_id'], $data);
+            } else {
+                $model->insert($data);
+            }
+
+            (new ScoreResultModel())->calculateAllResults((int) $submission['sub_id']);
+
+            $pres = $db->table('prestasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+            $org  = $db->table('organisasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+            $bah  = $db->table('bahasa')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+
+            $stillHasRevisi = ($pres && $pres['pres_status'] === 'revisi')
+                || ($org && $org['org_status'] === 'revisi')
+                || ($bah && $bah['bah_status'] === 'revisi');
+
+            if (! $stillHasRevisi && ! empty($submission['rejection_notes'])) {
+                (new SubmissionModel())->update($submission['sub_id'], [
+                    'rejection_notes' => null,
+                    'reviewed_by'     => null,
+                    'updated_at'      => date('Y-m-d H:i:s'),
+                ]);
+                (new LogModel())->recordSystemLog($userId, "Mahasiswa mengunggah ulang dokumen revisi untuk pengajuan #{$submission['sub_id']}");
+            }
+
+            if ($db->transStatus() === false) {
+                throw new \RuntimeException('Transaksi database gagal saat menyimpan dokumen.');
+            }
+
+            $db->transCommit();
+        } catch (\Throwable $e) {
+            $db->transRollback();
+            if (is_file($newFilePath)) {
+                @unlink($newFilePath);
+            }
+
+            return $this->response->setStatusCode(500)->setJSON([
+                'success' => false,
+                'message' => 'Gagal menyimpan dokumen. Dokumen lama tetap dipertahankan.',
+            ]);
+        }
+
+        // Hapus file fisik lama hanya setelah transaksi DB berhasil commit
+        if ($oldFilePath && is_file($oldFilePath)) {
+            @unlink($oldFilePath);
         }
 
         $user = (new UserModel())->find($userId);
-        $this->validateDocumentWithAi($modelClass, $prefix, $folder, $submission['sub_id'], $kategori, $newName, $user['name'] ?? '');
-
-        // Hitung ulang skor setelah dokumen tersimpan / divalidasi AI
-        (new ScoreResultModel())->calculateAllResults($submission['sub_id']);
-
-        // Cek apakah masih ada dokumen lain yang berstatus 'revisi'
-        $db = \Config\Database::connect();
-        $pres = $db->table('prestasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
-        $org  = $db->table('organisasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
-        $bah  = $db->table('bahasa')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
-
-        $stillHasRevisi = ($pres && $pres['pres_status'] === 'revisi')
-            || ($org && $org['org_status'] === 'revisi')
-            || ($bah && $bah['bah_status'] === 'revisi');
-
-        if (! $stillHasRevisi && ! empty($submission['rejection_notes'])) {
-            // Mahasiswa sudah mengunggah ulang semua dokumen revisi yang diminta!
-            // Reset rejection_notes dan reviewed_by agar status di Admin kembali menjadi "Perlu Ditinjau" (review)
-            (new SubmissionModel())->update($submission['sub_id'], [
-                'rejection_notes' => null,
-                'reviewed_by'     => null,
-                'updated_at'      => date('Y-m-d H:i:s'),
-            ]);
-            (new LogModel())->recordSystemLog((int) $userId, "Mahasiswa mengunggah ulang dokumen revisi untuk pengajuan #{$submission['sub_id']}");
-        }
+        $this->validateDocumentWithAi($modelClass, $prefix, $folder, (int) $submission['sub_id'], $kategori, $newName, $user['name'] ?? '');
 
         $docTerbaru = $model->where('sub_id', $submission['sub_id'])->first();
 
@@ -297,6 +360,469 @@ class PengajuanController extends BaseController
                 $prefix . '_score'  => $docTerbaru[$prefix . '_score'],
                 $prefix . '_status' => $docTerbaru[$prefix . '_status'],
             ],
+        ]);
+    }
+
+    /**
+     * POST /pengajuan/stage/{category}
+     * Tahap 1 staging upload: memvalidasi & menyimpan file ke area sementara tanpa menimpa dokumen/DB lama.
+     */
+    public function stageDocument(string $category)
+    {
+        $cfg = $this->categoryConfig($category);
+        if (! $cfg) {
+            return $this->response->setStatusCode(404)->setJSON([
+                'success' => false,
+                'message' => 'Kategori dokumen tidak valid.',
+            ]);
+        }
+
+        [$modelClass, $prefix, $folder, $label] = $cfg;
+        $userId     = (int) session()->get('user_id');
+        $submission = (new SubmissionModel())->findActiveByUser($userId);
+
+        if (! $submission) {
+            return $this->response->setStatusCode(404)->setJSON([
+                'success' => false,
+                'message' => 'Kamu belum memiliki pengajuan.',
+            ]);
+        }
+
+        $existingCheck = (new $modelClass())->where('sub_id', $submission['sub_id'])->first();
+        $sedangRevisi  = $existingCheck && ($existingCheck[$prefix . '_status'] ?? '') === 'revisi';
+
+        if ($submission['status'] !== 'draft' && ! $sedangRevisi) {
+            return $this->response->setStatusCode(403)->setJSON([
+                'success' => false,
+                'message' => 'Pengajuan sudah dikirim dan dokumen ini tidak dalam status revisi.',
+            ]);
+        }
+
+        $txId = (string) $this->request->getPost('tx_id');
+        $dir  = $this->stageDir($userId, $txId);
+        if (! $dir) {
+            return $this->response->setStatusCode(422)->setJSON([
+                'success' => false,
+                'message' => 'Token transaksi upload tidak valid.',
+            ]);
+        }
+
+        $catField  = $prefix . '_cat';
+        $fileField = $prefix . '_file';
+
+        $rules = [
+            $catField  => 'required|in_list[' . implode(',', array_keys($modelClass::SCORES)) . ']',
+            $fileField => "uploaded[{$fileField}]|max_size[{$fileField},2048]|mime_in[{$fileField},image/jpeg,image/png,application/pdf]",
+        ];
+
+        if (! $this->validate($rules)) {
+            return $this->response->setStatusCode(422)->setJSON([
+                'success' => false,
+                'errors'  => $this->validator->getErrors(),
+            ]);
+        }
+
+        if (! is_dir($dir)) {
+            @mkdir($dir, 0775, true);
+        }
+
+        $file       = $this->request->getFile($fileField);
+        $stagedName = $file->getRandomName();
+        $file->move($dir, $stagedName);
+
+        file_put_contents($dir . '/' . $category . '.json', json_encode([
+            'cat'  => (string) $this->request->getPost($catField),
+            'file' => $stagedName,
+        ]));
+
+        return $this->response->setJSON([
+            'success' => true,
+            'message' => $label . ' berhasil di-stage.',
+        ]);
+    }
+
+    /**
+     * DELETE /pengajuan/stage/{txId}
+     * Membersihkan file staging ketika salah satu upload gagal atau commit dibatalkan.
+     */
+    public function discardStage(string $txId)
+    {
+        $dir = $this->stageDir((int) session()->get('user_id'), $txId);
+        if ($dir) {
+            $this->removeDir($dir);
+        }
+
+        return $this->response->setJSON(['success' => true]);
+    }
+
+    /**
+     * POST /pengajuan/commit
+     * Menyimpan seluruh perubahan dokumen + form_data + optional submit secara transaksional,
+     * menjaga file lama tetap utuh hingga transaksi berhasil commit.
+     */
+    public function commitApplication()
+    {
+        $userId          = (int) session()->get('user_id');
+        $submissionModel = new SubmissionModel();
+        $submission      = $submissionModel->findActiveByUser($userId);
+
+        if (! $submission) {
+            return $this->response->setStatusCode(404)->setJSON([
+                'success' => false,
+                'message' => 'Kamu belum memiliki pengajuan.',
+            ]);
+        }
+
+        $input = $this->request->getJSON(true);
+        if (! is_array($input)) {
+            return $this->response->setStatusCode(422)->setJSON([
+                'success' => false,
+                'message' => 'Payload transaksi harus berupa JSON.',
+            ]);
+        }
+
+        $rawForm           = $input['form_data'] ?? [];
+        $stagedCategories  = array_values(array_unique(array_filter((array) ($input['staged_categories'] ?? []), 'is_string')));
+        $deleteCategories  = array_values(array_unique(array_filter((array) ($input['delete_categories'] ?? []), 'is_string')));
+        $txId              = (string) ($input['tx_id'] ?? '');
+        $shouldSubmit      = ! empty($input['submit']);
+
+        if (! is_array($rawForm)) {
+            return $this->response->setStatusCode(422)->setJSON([
+                'success' => false,
+                'message' => 'Form harus berupa objek JSON.',
+            ]);
+        }
+
+        $allowed = [
+            'hasPrestasi', 'namaPrestasi', 'tingkatPrestasi', 'tahunPrestasi', 'penyelenggara',
+            'hasOrganisasi', 'namaOrganisasi', 'tingkatOrganisasi', 'jabatan', 'periode',
+            'hasBahasa', 'bahasa', 'tingkatSertifikat', 'skor', 'tanggalTes', 'lembagaPenerbit', 'tanggalKedaluwarsa',
+        ];
+        $form = [];
+        foreach ($allowed as $key) {
+            $value = $rawForm[$key] ?? '';
+            if (! is_string($value) || mb_strlen($value) > 500) {
+                return $this->response->setStatusCode(422)->setJSON([
+                    'success' => false,
+                    'message' => 'Isi form tidak valid.',
+                ]);
+            }
+            $form[$key] = $value;
+        }
+
+        $db           = \Config\Database::connect();
+        $existingDocs = [
+            'prestasi'   => $db->table('prestasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray(),
+            'organisasi' => $db->table('organisasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray(),
+            'bahasa'     => $db->table('bahasa')->where('sub_id', $submission['sub_id'])->get()->getRowArray(),
+        ];
+
+        if ($submission['status'] !== 'draft') {
+            $existingForm = json_decode((string) ($submission['form_data'] ?? '{}'), true) ?: [];
+            $groups = [
+                'prestasi'   => ['pres', ['hasPrestasi', 'namaPrestasi', 'tingkatPrestasi', 'tahunPrestasi', 'penyelenggara']],
+                'organisasi' => ['org', ['hasOrganisasi', 'namaOrganisasi', 'tingkatOrganisasi', 'jabatan', 'periode']],
+                'bahasa'     => ['bah', ['hasBahasa', 'bahasa', 'tingkatSertifikat', 'skor', 'tanggalTes', 'lembagaPenerbit', 'tanggalKedaluwarsa']],
+            ];
+            foreach ($groups as $table => [$prefix, $keys]) {
+                $doc = $existingDocs[$table] ?? null;
+                if (($doc[$prefix . '_status'] ?? '') !== 'revisi') {
+                    foreach ($keys as $key) {
+                        $form[$key] = $existingForm[$key] ?? '';
+                    }
+                }
+            }
+        }
+
+        foreach ($deleteCategories as $delCat) {
+            if (! $this->categoryConfig($delCat)) {
+                return $this->response->setStatusCode(422)->setJSON(['success' => false, 'message' => 'Kategori hapus tidak valid.']);
+            }
+            if ($submission['status'] !== 'draft' && ! empty($existingDocs[$delCat])) {
+                return $this->response->setStatusCode(403)->setJSON(['success' => false, 'message' => 'Dokumen sudah dikirim dan tidak dapat dihapus.']);
+            }
+        }
+
+        $stageBaseDir = null;
+        $stagedMeta   = [];
+        if (count($stagedCategories) > 0) {
+            $stageBaseDir = $this->stageDir($userId, $txId);
+            if (! $stageBaseDir || ! is_dir($stageBaseDir)) {
+                return $this->response->setStatusCode(422)->setJSON([
+                    'success' => false,
+                    'message' => 'Data upload sementara tidak ditemukan. Silakan ulangi penyimpanan.',
+                ]);
+            }
+
+            foreach ($stagedCategories as $catKey) {
+                $cfg = $this->categoryConfig($catKey);
+                if (! $cfg) {
+                    return $this->response->setStatusCode(422)->setJSON(['success' => false, 'message' => 'Kategori upload tidak valid.']);
+                }
+                [$modelClass, $prefix] = $cfg;
+                $existingDoc  = $existingDocs[$catKey] ?? null;
+                $sedangRevisi = $existingDoc && ($existingDoc[$prefix . '_status'] ?? '') === 'revisi';
+                if ($submission['status'] !== 'draft' && ! $sedangRevisi) {
+                    return $this->response->setStatusCode(403)->setJSON([
+                        'success' => false,
+                        'message' => 'Pengajuan sudah dikirim dan dokumen ini tidak dalam status revisi.',
+                    ]);
+                }
+
+                $metaPath = $stageBaseDir . '/' . $catKey . '.json';
+                $meta     = is_file($metaPath) ? json_decode((string) file_get_contents($metaPath), true) : null;
+                $stagedFile = (is_array($meta) && ! empty($meta['file']))
+                    ? $stageBaseDir . '/' . basename((string) $meta['file'])
+                    : null;
+
+                if (! $meta || empty($meta['cat']) || ! isset($modelClass::SCORES[$meta['cat']]) || ! $stagedFile || ! is_file($stagedFile)) {
+                    return $this->response->setStatusCode(422)->setJSON([
+                        'success' => false,
+                        'message' => "Berkas sementara untuk {$catKey} tidak lengkap.",
+                    ]);
+                }
+
+                $stagedMeta[$catKey] = [
+                    'cat'        => $meta['cat'],
+                    'stagedPath' => $stagedFile,
+                ];
+            }
+        }
+
+        if ($shouldSubmit) {
+            $hasRevisi = ! empty($submission['rejection_notes'])
+                || (($existingDocs['prestasi']['pres_status'] ?? '') === 'revisi')
+                || (($existingDocs['organisasi']['org_status'] ?? '') === 'revisi')
+                || (($existingDocs['bahasa']['bah_status'] ?? '') === 'revisi');
+
+            if ($submission['status'] !== 'draft' && ! $hasRevisi) {
+                return $this->response->setStatusCode(409)->setJSON([
+                    'success' => false,
+                    'message' => 'Pengajuan sudah pernah dikirim dan tidak dalam status revisi.',
+                ]);
+            }
+
+            if ($periodError = $this->checkPeriodOpenForRegistration($hasRevisi)) {
+                return $this->response->setStatusCode(403)->setJSON([
+                    'success' => false,
+                    'message' => $periodError,
+                ]);
+            }
+
+            $willHavePres = isset($stagedMeta['prestasi']) || (! in_array('prestasi', $deleteCategories, true) && ! empty($existingDocs['prestasi']));
+            $willHaveOrg  = isset($stagedMeta['organisasi']) || (! in_array('organisasi', $deleteCategories, true) && ! empty($existingDocs['organisasi']));
+            $willHaveBah  = isset($stagedMeta['bahasa']) || (! in_array('bahasa', $deleteCategories, true) && ! empty($existingDocs['bahasa']));
+
+            $submitErrors = $this->validateSubmissionCompleteness($form, $willHavePres, $willHaveOrg, $willHaveBah);
+            if ($submitErrors) {
+                return $this->response->setStatusCode(422)->setJSON([
+                    'success' => false,
+                    'message' => 'Pengajuan belum lengkap.',
+                    'errors'  => $submitErrors,
+                ]);
+            }
+        }
+
+        // Pindahkan file baru dari staging ke folder tujuan tanpa menghapus file lama terlebih dahulu
+        $movedNewFiles     = [];
+        $oldFilesToUnlink  = [];
+        $committedUploads  = [];
+
+        foreach ($stagedMeta as $catKey => $info) {
+            [$modelClass, $prefix, $folder] = $this->categoryConfig($catKey);
+            $destDir = WRITEPATH . 'uploads/' . $folder;
+            if (! is_dir($destDir)) {
+                @mkdir($destDir, 0775, true);
+            }
+            $ext     = pathinfo($info['stagedPath'], PATHINFO_EXTENSION);
+            $newName = bin2hex(random_bytes(16)) . ($ext ? '.' . $ext : '');
+            $dest    = $destDir . '/' . $newName;
+
+            if (! @rename($info['stagedPath'], $dest)) {
+                if (! @copy($info['stagedPath'], $dest)) {
+                    foreach ($movedNewFiles as $m) {
+                        @unlink($m);
+                    }
+
+                    return $this->response->setStatusCode(500)->setJSON([
+                        'success' => false,
+                        'message' => 'Gagal memindahkan dokumen yang diunggah.',
+                    ]);
+                }
+            }
+
+            $movedNewFiles[]           = $dest;
+            $committedUploads[$catKey] = [
+                'modelClass' => $modelClass,
+                'prefix'     => $prefix,
+                'folder'     => $folder,
+                'cat'        => $info['cat'],
+                'fileName'   => $newName,
+            ];
+        }
+
+        try {
+            $db->transBegin();
+
+            foreach ($committedUploads as $catKey => $up) {
+                $prefix    = $up['prefix'];
+                $fileField = $prefix . '_file';
+                $existing  = $existingDocs[$catKey] ?? null;
+
+                if ($existing && ! empty($existing[$fileField])) {
+                    $oldFilesToUnlink[] = WRITEPATH . 'uploads/' . $up['folder'] . '/' . basename((string) $existing[$fileField]);
+                }
+
+                $rowData = [
+                    'sub_id'             => $submission['sub_id'],
+                    $prefix . '_cat'     => $up['cat'],
+                    $prefix . '_score'   => 0,
+                    $fileField           => $up['fileName'],
+                    $prefix . '_status'  => 'pending',
+                    'catatan'            => null,
+                ];
+
+                $model = new $up['modelClass']();
+                if ($existing) {
+                    $model->update($existing[$prefix . '_id'], $rowData);
+                } else {
+                    $model->insert($rowData);
+                }
+            }
+
+            foreach ($deleteCategories as $delCat) {
+                if (isset($committedUploads[$delCat])) {
+                    continue;
+                }
+                [$modelClass, $prefix, $folder] = $this->categoryConfig($delCat);
+                $existing = $existingDocs[$delCat] ?? null;
+                if ($existing) {
+                    $db->table($delCat)->where('sub_id', $submission['sub_id'])->delete();
+                    if (! empty($existing[$prefix . '_file'])) {
+                        $oldFilesToUnlink[] = WRITEPATH . 'uploads/' . $folder . '/' . basename((string) $existing[$prefix . '_file']);
+                    }
+                }
+            }
+
+            $submissionUpdate = ['form_data' => json_encode($form)];
+            $submissionModel->update($submission['sub_id'], $submissionUpdate);
+
+            // Sinkronkan kategori dokumen yang tidak diganti jika tingkat/jabatan form berubah
+            $orgLevels = [
+                'internasional' => 'internasional', 'nasional' => 'nasional',
+                'provinsi' => 'lokal', 'kabupaten-kota' => 'lokal',
+                'kecamatan' => 'lokal', 'kampus' => 'lokal', 'lokal' => 'lokal', 'sekolah' => 'lokal',
+            ];
+            $orgRoles = [
+                'ketua' => 'ketua', 'wakil' => 'wakil', 'wakil-ketua' => 'wakil',
+                'anggota_aktif' => 'anggota_aktif', 'anggota' => 'anggota_aktif',
+                'sekretaris' => 'anggota_aktif', 'bendahara' => 'anggota_aktif',
+                'koordinator-divisi' => 'anggota_aktif', 'koordinator' => 'anggota_aktif',
+            ];
+            $normOrg = ($orgLevels[$form['tingkatOrganisasi'] ?? ''] ?? '') . '_' . ($orgRoles[$form['jabatan'] ?? ''] ?? '');
+
+            $catSyncMap = [
+                'prestasi'   => [PrestasiModel::class, 'pres', $form['tingkatPrestasi'] ?? ''],
+                'organisasi' => [OrganisasiModel::class, 'org', $normOrg],
+                'bahasa'     => [BahasaModel::class, 'bah', $form['tingkatSertifikat'] ?? ''],
+            ];
+
+            foreach ($catSyncMap as $table => [$modelClass, $prefix, $newCat]) {
+                if (isset($committedUploads[$table]) || in_array($table, $deleteCategories, true)) {
+                    continue;
+                }
+                $doc = $db->table($table)->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+                if (! $doc) {
+                    continue;
+                }
+                $canEditDoc = $submission['status'] === 'draft' || ($doc[$prefix . '_status'] ?? '') === 'revisi';
+                $newCat     = trim((string) $newCat);
+                if ($canEditDoc && $newCat !== '' && $newCat !== ($doc[$prefix . '_cat'] ?? '') && isset($modelClass::SCORES[$newCat])) {
+                    $db->table($table)->where($prefix . '_id', $doc[$prefix . '_id'])->update([
+                        $prefix . '_cat'   => $newCat,
+                        $prefix . '_score' => $modelClass::SCORES[$newCat],
+                    ]);
+                }
+            }
+
+            if ($shouldSubmit) {
+                foreach (['prestasi' => 'pres', 'organisasi' => 'org', 'bahasa' => 'bah'] as $table => $prefix) {
+                    $doc = $db->table($table)->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+                    if ($doc && ($doc[$prefix . '_status'] ?? '') === 'revisi') {
+                        $db->table($table)->where($prefix . '_id', $doc[$prefix . '_id'])->update([
+                            $prefix . '_status' => 'pending',
+                            'catatan'           => null,
+                        ]);
+                    }
+                }
+
+                $submissionModel->update($submission['sub_id'], [
+                    'status'          => 'submitted',
+                    'rejection_notes' => null,
+                    'reviewed_by'     => null,
+                    'submitted_at'    => date('Y-m-d H:i:s'),
+                ]);
+                (new LogModel())->recordLog($submission['sub_id'], $userId, 'submitted');
+            } else {
+                $pres = $db->table('prestasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+                $org  = $db->table('organisasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+                $bah  = $db->table('bahasa')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+
+                $stillHasRevisi = ($pres && ($pres['pres_status'] ?? '') === 'revisi')
+                    || ($org && ($org['org_status'] ?? '') === 'revisi')
+                    || ($bah && ($bah['bah_status'] ?? '') === 'revisi');
+
+                if (! $stillHasRevisi && ! empty($submission['rejection_notes'])) {
+                    $submissionModel->update($submission['sub_id'], [
+                        'rejection_notes' => null,
+                        'reviewed_by'     => null,
+                        'updated_at'      => date('Y-m-d H:i:s'),
+                    ]);
+                    (new LogModel())->recordSystemLog($userId, "Mahasiswa mengunggah ulang dokumen revisi untuk pengajuan #{$submission['sub_id']}");
+                }
+            }
+
+            (new ScoreResultModel())->calculateAllResults((int) $submission['sub_id']);
+
+            if ($db->transStatus() === false) {
+                throw new \RuntimeException('Transaksi database gagal saat menyimpan pengajuan.');
+            }
+
+            $db->transCommit();
+        } catch (\Throwable $e) {
+            $db->transRollback();
+            foreach ($movedNewFiles as $m) {
+                if (is_file($m)) {
+                    @unlink($m);
+                }
+            }
+
+            return $this->response->setStatusCode(500)->setJSON([
+                'success' => false,
+                'message' => 'Gagal menyimpan pengajuan. Perubahan dibatalkan dan dokumen lama tetap aman.',
+            ]);
+        }
+
+        foreach ($oldFilesToUnlink as $oldFile) {
+            if (is_file($oldFile)) {
+                @unlink($oldFile);
+            }
+        }
+        if ($stageBaseDir) {
+            $this->removeDir($stageBaseDir);
+        }
+
+        if ($committedUploads) {
+            $user = (new UserModel())->find($userId);
+            foreach ($committedUploads as $up) {
+                $this->validateDocumentWithAi($up['modelClass'], $up['prefix'], $up['folder'], (int) $submission['sub_id'], $up['cat'], $up['fileName'], $user['name'] ?? '');
+            }
+        }
+
+        return $this->response->setJSON([
+            'success' => true,
+            'message' => $shouldSubmit ? 'Pengajuan berhasil dikirim.' : 'Perubahan pengajuan berhasil disimpan.',
         ]);
     }
 
@@ -468,6 +994,65 @@ class PengajuanController extends BaseController
             'message' => 'Dosen penilai berhasil ditetapkan.',
         ]);
     }
+    private function validateSubmissionCompleteness(array $formData, bool $hasPresDoc, bool $hasOrgDoc, bool $hasBahDoc): array
+    {
+        $errors        = [];
+        $hasPrestasi   = $formData['hasPrestasi'] ?? '';
+        $hasOrganisasi = $formData['hasOrganisasi'] ?? '';
+        $hasBahasa     = $formData['hasBahasa'] ?? '';
+
+        if (! in_array($hasPrestasi, ['ya', 'tidak'], true)) {
+            $errors[] = 'Pilihan kategori Prestasi wajib diisi.';
+        }
+        if (! in_array($hasOrganisasi, ['ya', 'tidak'], true)) {
+            $errors[] = 'Pilihan kategori Organisasi wajib diisi.';
+        }
+        if (! in_array($hasBahasa, ['ya', 'tidak'], true)) {
+            $errors[] = 'Pilihan kategori Bahasa Asing wajib diisi.';
+        }
+
+        if ($hasPrestasi !== 'ya' && $hasOrganisasi !== 'ya' && $hasBahasa !== 'ya') {
+            $errors[] = 'Minimal satu kategori (Prestasi, Organisasi, atau Bahasa Asing) harus diajukan.';
+        }
+
+        if ($hasPrestasi === 'ya') {
+            if (trim((string) ($formData['namaPrestasi'] ?? '')) === ''
+                || trim((string) ($formData['tingkatPrestasi'] ?? '')) === ''
+                || trim((string) ($formData['tahunPrestasi'] ?? '')) === ''
+                || trim((string) ($formData['penyelenggara'] ?? '')) === '') {
+                $errors[] = 'Detail Prestasi (nama, tingkat, tahun, dan penyelenggara) wajib dilengkapi.';
+            }
+            if (! $hasPresDoc) {
+                $errors[] = 'Dokumen Prestasi wajib diunggah.';
+            }
+        }
+        if ($hasOrganisasi === 'ya') {
+            if (trim((string) ($formData['namaOrganisasi'] ?? '')) === ''
+                || trim((string) ($formData['tingkatOrganisasi'] ?? '')) === ''
+                || trim((string) ($formData['jabatan'] ?? '')) === ''
+                || trim((string) ($formData['periode'] ?? '')) === '') {
+                $errors[] = 'Detail Organisasi (nama, tingkat, jabatan, dan periode) wajib dilengkapi.';
+            }
+            if (! $hasOrgDoc) {
+                $errors[] = 'Dokumen Organisasi wajib diunggah.';
+            }
+        }
+        if ($hasBahasa === 'ya') {
+            if (trim((string) ($formData['bahasa'] ?? '')) === ''
+                || trim((string) ($formData['tingkatSertifikat'] ?? '')) === ''
+                || trim((string) ($formData['skor'] ?? '')) === ''
+                || trim((string) ($formData['tanggalTes'] ?? '')) === ''
+                || trim((string) ($formData['lembagaPenerbit'] ?? '')) === '') {
+                $errors[] = 'Detail Bahasa Asing (bahasa, tingkat sertifikat, skor, tanggal tes, dan lembaga penerbit) wajib dilengkapi.';
+            }
+            if (! $hasBahDoc) {
+                $errors[] = 'Dokumen Bahasa Asing wajib diunggah.';
+            }
+        }
+
+        return $errors;
+    }
+
     /**
      * POST /pengajuan/submit
      */
@@ -508,64 +1093,12 @@ class PengajuanController extends BaseController
             ]);
         }
 
-        $errors   = [];
         $formData = json_decode((string) ($submission['form_data'] ?? '{}'), true);
         if (! is_array($formData)) {
             $formData = [];
         }
 
-        $hasPrestasi   = $formData['hasPrestasi'] ?? '';
-        $hasOrganisasi = $formData['hasOrganisasi'] ?? '';
-        $hasBahasa     = $formData['hasBahasa'] ?? '';
-
-        if (! in_array($hasPrestasi, ['ya', 'tidak'], true)) {
-            $errors[] = 'Pilihan kategori Prestasi wajib diisi.';
-        }
-        if (! in_array($hasOrganisasi, ['ya', 'tidak'], true)) {
-            $errors[] = 'Pilihan kategori Organisasi wajib diisi.';
-        }
-        if (! in_array($hasBahasa, ['ya', 'tidak'], true)) {
-            $errors[] = 'Pilihan kategori Bahasa Asing wajib diisi.';
-        }
-
-        if ($hasPrestasi !== 'ya' && $hasOrganisasi !== 'ya' && $hasBahasa !== 'ya') {
-            $errors[] = 'Minimal satu kategori (Prestasi, Organisasi, atau Bahasa Asing) harus diajukan.';
-        }
-
-        if ($hasPrestasi === 'ya') {
-            if (trim((string) ($formData['namaPrestasi'] ?? '')) === ''
-                || trim((string) ($formData['tingkatPrestasi'] ?? '')) === ''
-                || trim((string) ($formData['tahunPrestasi'] ?? '')) === ''
-                || trim((string) ($formData['penyelenggara'] ?? '')) === '') {
-                $errors[] = 'Detail Prestasi (nama, tingkat, tahun, dan penyelenggara) wajib dilengkapi.';
-            }
-            if (! $pres) {
-                $errors[] = 'Dokumen Prestasi wajib diunggah.';
-            }
-        }
-        if ($hasOrganisasi === 'ya') {
-            if (trim((string) ($formData['namaOrganisasi'] ?? '')) === ''
-                || trim((string) ($formData['tingkatOrganisasi'] ?? '')) === ''
-                || trim((string) ($formData['jabatan'] ?? '')) === ''
-                || trim((string) ($formData['periode'] ?? '')) === '') {
-                $errors[] = 'Detail Organisasi (nama, tingkat, jabatan, dan periode) wajib dilengkapi.';
-            }
-            if (! $org) {
-                $errors[] = 'Dokumen Organisasi wajib diunggah.';
-            }
-        }
-        if ($hasBahasa === 'ya') {
-            if (trim((string) ($formData['bahasa'] ?? '')) === ''
-                || trim((string) ($formData['tingkatSertifikat'] ?? '')) === ''
-                || trim((string) ($formData['skor'] ?? '')) === ''
-                || trim((string) ($formData['tanggalTes'] ?? '')) === ''
-                || trim((string) ($formData['lembagaPenerbit'] ?? '')) === '') {
-                $errors[] = 'Detail Bahasa Asing (bahasa, tingkat sertifikat, skor, tanggal tes, dan lembaga penerbit) wajib dilengkapi.';
-            }
-            if (! $bah) {
-                $errors[] = 'Dokumen Bahasa Asing wajib diunggah.';
-            }
-        }
+        $errors = $this->validateSubmissionCompleteness($formData, (bool) $pres, (bool) $org, (bool) $bah);
 
         if ($errors) {
             return $this->response->setStatusCode(422)->setJSON([
