@@ -152,20 +152,20 @@ class PeriodeModel extends Model
             }
 
             $candidates = $db->table('submission s')
-                ->select('s.sub_id, s.status, s.reviewed_by, u.user_id, u.name, u.induk, u.email, u.year, sr.total_score')
+                ->select('s.sub_id, s.status, s.reviewed_by, s.rejection_notes, u.user_id, u.name, u.induk, u.email, u.year, sr.total_score, (COALESCE(sr.ipk_result,0)+COALESCE(sr.skpi_result,0)+COALESCE(sr.pres_result,0)+COALESCE(sr.org_result,0)+COALESCE(sr.bah_result,0)) as tahap1_score')
                 ->join('users u', 'u.user_id = s.user_id')
                 ->join('score_result sr', 'sr.sub_id = s.sub_id', 'left')
                 ->where('u.year', $year)
                 ->where('u.deleted_at', null)
+                ->where('s.rejection_notes', null)
                 ->whereIn('s.status', ['submitted', 'top3', 'pending_reviewed', 'ranked'])
-                ->orderBy('sr.total_score', 'DESC')
+                ->orderBy('tahap1_score', 'DESC')
                 ->orderBy('s.submitted_at', 'ASC')
                 ->get()
                 ->getResultArray();
 
-            // Utamakan kandidat yang dokumennya sudah diverifikasi / disetujui Admin
+            // Hanya kandidat yang berkas Tahap 1-nya sudah diverifikasi / disetujui Admin
             $verifiedCandidates = [];
-            $otherCandidates    = [];
 
             foreach ($candidates as $cand) {
                 $subId = (int) $cand['sub_id'];
@@ -173,7 +173,8 @@ class PeriodeModel extends Model
                 $org   = $db->table('organisasi')->where('sub_id', $subId)->get()->getRowArray();
                 $bah   = $db->table('bahasa')->where('sub_id', $subId)->get()->getRowArray();
 
-                $hasRevisiOrDitolak = ($pres && in_array($pres['pres_status'], ['revisi', 'ditolak'], true))
+                $hasRevisiOrDitolak = ! empty($cand['rejection_notes'])
+                    || ($pres && in_array($pres['pres_status'], ['revisi', 'ditolak'], true))
                     || ($org && in_array($org['org_status'], ['revisi', 'ditolak'], true))
                     || ($bah && in_array($bah['bah_status'], ['revisi', 'ditolak'], true));
 
@@ -193,13 +194,10 @@ class PeriodeModel extends Model
 
                 if ($isApproved) {
                     $verifiedCandidates[] = $cand;
-                } else {
-                    $otherCandidates[] = $cand;
                 }
             }
 
-            $pool = count($verifiedCandidates) > 0 ? $verifiedCandidates : $otherCandidates;
-            $top3 = array_slice($pool, 0, 3);
+            $top3 = array_slice($verifiedCandidates, 0, 3);
 
             foreach ($top3 as $idx => $winner) {
                 $rank  = $idx + 1;

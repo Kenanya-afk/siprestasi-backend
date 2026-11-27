@@ -69,24 +69,38 @@ class StudentPortalController extends BaseController
             $lecturers[] = $id ? (new UserModel())->select('user_id,name,email')->find($id) : null;
         }
         $period = (new PeriodeModel())->getCurrent();
-        $rank = null;
+        $stage1Rank = null;
+        $finalRank = null;
         if ($submission && $score && (!empty($period['is_closed']) || in_array($submission['status'], ['top3', 'pending_reviewed', 'ranked'])) && $submission['status'] !== 'draft') {
-            $rank = 1 + $db->table('score_result sr')->join('submission s', 's.sub_id = sr.sub_id')
+            $myStage1Score = (float) (($score['ipk_result'] ?? 0) + ($score['skpi_result'] ?? 0) + ($score['pres_result'] ?? 0) + ($score['org_result'] ?? 0) + ($score['bah_result'] ?? 0));
+            $stage1Rank = 1 + $db->table('score_result sr')->join('submission s', 's.sub_id = sr.sub_id')
                 ->join('users u', 'u.user_id = s.user_id')->where('u.year', $user['year'])
                 ->where('u.deleted_at', null)
                 ->where('s.status !=', 'ditolak')
                 ->where('s.rejection_notes', null)
                 ->where('(s.reviewed_by IS NOT NULL OR s.status IN (\'top3\', \'pending_reviewed\', \'ranked\'))', null, false)
-                ->where('sr.total_score >', $score['total_score'])->countAllResults();
+                ->where('(COALESCE(sr.ipk_result,0)+COALESCE(sr.skpi_result,0)+COALESCE(sr.pres_result,0)+COALESCE(sr.org_result,0)+COALESCE(sr.bah_result,0)) >', $myStage1Score, false)
+                ->countAllResults();
+
+            if (!empty($period['is_final_published']) && $score['pv_result'] !== null) {
+                $finalRank = 1 + $db->table('score_result sr')->join('submission s', 's.sub_id = sr.sub_id')
+                    ->join('users u', 'u.user_id = s.user_id')->where('u.year', $user['year'])
+                    ->where('u.deleted_at', null)
+                    ->whereIn('s.status', ['top3', 'pending_reviewed', 'ranked'])
+                    ->where('sr.pv_result IS NOT NULL', null, false)
+                    ->where('sr.total_score >', $score['total_score'])
+                    ->countAllResults();
+            }
         }
         $finalistsByCohort = [];
-        if ($period && !empty($period['is_closed'])) {
+        if ($period && !empty($period['is_closed']) && !empty($period['is_final_published'])) {
             $finRows = $db->table('submission s')
                 ->select('s.sub_id, s.user_id, u.name, u.induk, u.year, sr.total_score, sr.pv_result, sr.ipk_result, sr.skpi_result, sr.pres_result, sr.org_result, sr.bah_result')
                 ->join('users u', 'u.user_id = s.user_id')
                 ->join('score_result sr', 'sr.sub_id = s.sub_id', 'left')
                 ->whereIn('s.status', ['top3', 'ranked', 'pending_reviewed'])
                 ->where('u.deleted_at', null)
+                ->where('sr.pv_result IS NOT NULL', null, false)
                 ->orderBy('u.year', 'ASC')
                 ->orderBy('sr.total_score', 'DESC')
                 ->get()
@@ -120,7 +134,9 @@ class StudentPortalController extends BaseController
         return $this->response->setJSON(['success' => true, 'data' => [
             'user' => $user, 'submission' => $submission, 'documents' => $documents,
             'master' => $master,
-            'score' => $score, 'rank' => $rank, 'reviewers' => $reviewers,
+            'score' => $score, 'rank' => $stage1Rank,
+            'stage1_rank' => $stage1Rank, 'final_rank' => $finalRank,
+            'reviewers' => $reviewers,
             'lecturers' => $lecturers, 'period' => $period,
             'finalists' => $finalistsByCohort[(string) $user['year']] ?? [],
             'finalistsByCohort' => $finalistsByCohort,
@@ -165,11 +181,11 @@ class StudentPortalController extends BaseController
         }
         $model->update($submission['sub_id'], ['form_data' => json_encode($form)]);
 
-        // BUG-03 fix: sinkronkan kategori dokumen & hitung ulang skor jika mahasiswa mengubah kategori tanpa upload ulang file
+        // BUG-03 & BUG-14 fix: sinkronkan kategori dokumen & hitung ulang skor dengan standar OrganisasiModel::SCORES
         $orgLevels = [
             'internasional' => 'internasional', 'nasional' => 'nasional',
-            'provinsi' => 'provinsi', 'kabupaten-kota' => 'kabupaten',
-            'kecamatan' => 'kecamatan', 'kampus' => 'kampus', 'lokal' => 'kampus', 'sekolah' => 'sekolah',
+            'provinsi' => 'lokal', 'kabupaten-kota' => 'lokal',
+            'kecamatan' => 'lokal', 'kampus' => 'lokal', 'lokal' => 'lokal', 'sekolah' => 'lokal',
         ];
         $orgRoles = [
             'ketua' => 'ketua', 'wakil' => 'wakil', 'wakil-ketua' => 'wakil',
@@ -218,7 +234,7 @@ class StudentPortalController extends BaseController
         $period = (new PeriodeModel())->getCurrent();
         $rankings = [];
 
-        if ($period && !empty($period['is_closed'])) {
+        if ($period && !empty($period['is_closed']) && !empty($period['is_final_published'])) {
             $db = db_connect();
             $rows = $db->table('submission s')
                 ->select('s.sub_id, u.name, u.induk, u.year, sr.total_score, sr.pv_result')

@@ -135,6 +135,47 @@ class PeriodeController extends BaseController
 
         $model   = new PeriodeModel();
         $current = $model->ensureCurrent();
+
+        if ($published) {
+            if (empty($current['is_closed'])) {
+                return $this->response->setStatusCode(422)->setJSON([
+                    'success' => false,
+                    'message' => 'Periode Tahap 1 belum ditutup. Tutup Tahap 1 dan selesaikan penilaian Pradita Value terlebih dahulu.',
+                ]);
+            }
+
+            $db        = \Config\Database::connect();
+            $finalists = $db->table('submission s')
+                ->select('s.sub_id, sr.pv_result')
+                ->join('users u', 'u.user_id = s.user_id')
+                ->join('score_result sr', 'sr.sub_id = s.sub_id', 'left')
+                ->whereIn('s.status', ['top3', 'ranked', 'pending_reviewed'])
+                ->where('u.deleted_at', null)
+                ->get()
+                ->getResultArray();
+
+            if (count($finalists) === 0) {
+                return $this->response->setStatusCode(422)->setJSON([
+                    'success' => false,
+                    'message' => 'Belum ada finalis Top 3 yang ditetapkan untuk diumumkan.',
+                ]);
+            }
+
+            $unfinished = 0;
+            foreach ($finalists as $fin) {
+                if ($fin['pv_result'] === null) {
+                    $unfinished++;
+                }
+            }
+
+            if ($unfinished > 0) {
+                return $this->response->setStatusCode(422)->setJSON([
+                    'success' => false,
+                    'message' => "Hasil akhir belum dapat diumumkan karena {$unfinished} finalis belum menyelesaikan penilaian Pradita Value.",
+                ]);
+            }
+        }
+
         $model->setFinalPublished((int) $current['periode_id'], $published);
 
         $actionText = $published ? 'Mengumumkan hasil akhir seleksi' : 'Menarik kembali pengumuman hasil akhir';

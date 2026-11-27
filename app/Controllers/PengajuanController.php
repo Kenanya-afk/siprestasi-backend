@@ -532,14 +532,39 @@ class PengajuanController extends BaseController
             $errors[] = 'Minimal satu kategori (Prestasi, Organisasi, atau Bahasa Asing) harus diajukan.';
         }
 
-        if ($hasPrestasi === 'ya' && ! $pres) {
-            $errors[] = 'Dokumen Prestasi wajib diunggah.';
+        if ($hasPrestasi === 'ya') {
+            if (trim((string) ($formData['namaPrestasi'] ?? '')) === ''
+                || trim((string) ($formData['tingkatPrestasi'] ?? '')) === ''
+                || trim((string) ($formData['tahunPrestasi'] ?? '')) === ''
+                || trim((string) ($formData['penyelenggara'] ?? '')) === '') {
+                $errors[] = 'Detail Prestasi (nama, tingkat, tahun, dan penyelenggara) wajib dilengkapi.';
+            }
+            if (! $pres) {
+                $errors[] = 'Dokumen Prestasi wajib diunggah.';
+            }
         }
-        if ($hasOrganisasi === 'ya' && ! $org) {
-            $errors[] = 'Dokumen Organisasi wajib diunggah.';
+        if ($hasOrganisasi === 'ya') {
+            if (trim((string) ($formData['namaOrganisasi'] ?? '')) === ''
+                || trim((string) ($formData['tingkatOrganisasi'] ?? '')) === ''
+                || trim((string) ($formData['jabatan'] ?? '')) === ''
+                || trim((string) ($formData['periode'] ?? '')) === '') {
+                $errors[] = 'Detail Organisasi (nama, tingkat, jabatan, dan periode) wajib dilengkapi.';
+            }
+            if (! $org) {
+                $errors[] = 'Dokumen Organisasi wajib diunggah.';
+            }
         }
-        if ($hasBahasa === 'ya' && ! $bah) {
-            $errors[] = 'Dokumen Bahasa Asing wajib diunggah.';
+        if ($hasBahasa === 'ya') {
+            if (trim((string) ($formData['bahasa'] ?? '')) === ''
+                || trim((string) ($formData['tingkatSertifikat'] ?? '')) === ''
+                || trim((string) ($formData['skor'] ?? '')) === ''
+                || trim((string) ($formData['tanggalTes'] ?? '')) === ''
+                || trim((string) ($formData['lembagaPenerbit'] ?? '')) === '') {
+                $errors[] = 'Detail Bahasa Asing (bahasa, tingkat sertifikat, skor, tanggal tes, dan lembaga penerbit) wajib dilengkapi.';
+            }
+            if (! $bah) {
+                $errors[] = 'Dokumen Bahasa Asing wajib diunggah.';
+            }
         }
 
         if ($errors) {

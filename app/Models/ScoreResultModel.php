@@ -37,7 +37,9 @@ class ScoreResultModel extends Model
         $orgResult  = round((float) ($org['org_score'] ?? 0) * self::WEIGHT_ORG, 2);
         $bahResult  = round((float) ($bah['bah_score'] ?? 0) * self::WEIGHT_BAH, 2);
 
-        $totalScore = $ipkResult + $skpiResult + $presResult + $orgResult + $bahResult;
+        $existing   = $this->where('sub_id', $subId)->first();
+        $existingPv = ($existing && $existing['pv_result'] !== null) ? (float) $existing['pv_result'] : null;
+        $totalScore = $ipkResult + $skpiResult + $presResult + $orgResult + $bahResult + ($existingPv ?? 0);
 
         $data = [
             'sub_id'        => $subId,
@@ -46,13 +48,12 @@ class ScoreResultModel extends Model
             'pres_result'   => $presResult,
             'org_result'    => $orgResult,
             'bah_result'    => $bahResult,
-            'pv_result'     => null,
+            'pv_result'     => $existingPv,
             'total_score'   => $totalScore,
             'status'        => 'pending_review',
             'calculated_at' => date('Y-m-d H:i:s'),
         ];
 
-        $existing = $this->where('sub_id', $subId)->first();
         if ($existing) {
             $this->update($existing['result_id'], $data);
         } else {

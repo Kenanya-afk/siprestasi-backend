@@ -14,7 +14,10 @@ class AuthFilter implements FilterInterface
      */
     public function before(RequestInterface $request, $arguments = null)
     {
-        if (! session()->get('isLoggedIn')) {
+        $session = session();
+        $userId  = (int) $session->get('user_id');
+
+        if (! $session->get('isLoggedIn') || $userId <= 0) {
             return service('response')
                 ->setStatusCode(401)
                 ->setJSON([
@@ -23,9 +26,34 @@ class AuthFilter implements FilterInterface
                 ]);
         }
 
+        $db   = \Config\Database::connect();
+        $user = $db->table('users')
+            ->select('user_id, role, is_active, status_verifikasi, deleted_at')
+            ->where('user_id', $userId)
+            ->get()
+            ->getRowArray();
+
+        $isActive = $user && in_array($user['is_active'], [true, 't', '1', 1], true);
+        $notDeleted = $user && empty($user['deleted_at']);
+        $verifiedMahasiswa = ! $user || $user['role'] !== 'mahasiswa' || $user['status_verifikasi'] === 'terverifikasi';
+
+        if (! $user || ! $isActive || ! $notDeleted || ! $verifiedMahasiswa) {
+            $session->destroy();
+            return service('response')
+                ->setStatusCode(401)
+                ->setJSON([
+                    'success' => false,
+                    'message' => 'Sesi berakhir atau akun Anda dinonaktifkan. Silakan login kembali.',
+                ]);
+        }
+
+        if ($user['role'] !== $session->get('role')) {
+            $session->set('role', $user['role']);
+        }
+
         if ($arguments) {
             $allowedRoles = $arguments; // contoh: ['admin', 'prodi']
-            $userRole     = session()->get('role');
+            $userRole     = $user['role'];
 
             if (! in_array($userRole, $allowedRoles, true)) {
                 return service('response')
