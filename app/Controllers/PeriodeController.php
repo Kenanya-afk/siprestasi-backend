@@ -123,4 +123,29 @@ class PeriodeController extends BaseController
             'data'    => $result,
         ]);
     }
+
+    /**
+     * POST /periode/publish-final
+     * Umumkan atau tarik pengumuman hasil akhir seleksi kepada mahasiswa.
+     */
+    public function publishFinal()
+    {
+        $input     = $this->request->getJSON(true) ?? [];
+        $published = array_key_exists('published', $input) ? (bool) $input['published'] : true;
+
+        $model   = new PeriodeModel();
+        $current = $model->ensureCurrent();
+        $model->setFinalPublished((int) $current['periode_id'], $published);
+
+        $actionText = $published ? 'Mengumumkan hasil akhir seleksi' : 'Menarik kembali pengumuman hasil akhir';
+        (new LogModel())->recordSystemLog((int) session()->get('user_id'), $actionText);
+
+        return $this->response->setJSON([
+            'success' => true,
+            'message' => $published
+                ? 'Hasil akhir seleksi resmi diumumkan kepada seluruh mahasiswa.'
+                : 'Pengumuman hasil akhir ditarik kembali.',
+            'data'    => $model->getCurrent(),
+        ]);
+    }
 }

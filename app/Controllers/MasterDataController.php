@@ -147,7 +147,9 @@ class MasterDataController extends BaseController
         $db->transStart();
         foreach ($clean as $data) {
             $data['imported_at'] = $now;
-            $existing = $model->findByIndukAndPeriod($data['induk'], $period);
+            $existing = $model->where('induk', $data['induk'])
+                              ->where('period', $period)
+                              ->first();
 
             if ($existing) {
                 $model->update($existing['master_id'], $data);
@@ -200,15 +202,32 @@ class MasterDataController extends BaseController
     private function readRows(string $path, string $ext): array
     {
         if ($ext === 'csv') {
-            // Excel Indonesia biasanya menyimpan CSV dengan pemisah ';'
-            $firstLine = (string) fgets(fopen($path, 'r'));
-            $reader    = new CsvReader();
-            $reader->setDelimiter(substr_count($firstLine, ';') > substr_count($firstLine, ',') ? ';' : ',');
-            $spreadsheet = $reader->load($path);
-        } else {
-            $spreadsheet = IOFactory::load($path);
+            $handle = fopen($path, 'r');
+            if ($handle === false) {
+                throw new \RuntimeException('Gagal membuka file CSV.');
+            }
+
+            $firstLine = (string) fgets($handle);
+            $firstLine = preg_replace('/^\xEF\xBB\xBF/', '', $firstLine);
+            $delimiter = substr_count($firstLine, ';') > substr_count($firstLine, ',') ? ';' : ',';
+            rewind($handle);
+
+            $rows = [];
+            while (($row = fgetcsv($handle, 0, $delimiter)) !== false) {
+                if (isset($row[0])) {
+                    $row[0] = preg_replace('/^\xEF\xBB\xBF/', '', (string) $row[0]);
+                }
+                $rows[] = $row;
+            }
+            fclose($handle);
+            return $rows;
         }
 
+        if (! class_exists(IOFactory::class)) {
+            throw new \RuntimeException('Library pembaca .xlsx belum terpasang di server. Gunakan format .csv.');
+        }
+
+        $spreadsheet = IOFactory::load($path);
         return $spreadsheet->getActiveSheet()->toArray(null, true, true, false);
     }
 

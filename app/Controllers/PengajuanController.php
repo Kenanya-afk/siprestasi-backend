@@ -327,7 +327,12 @@ class PengajuanController extends BaseController
             ]);
         }
 
-        $input = $this->request->getJSON(true) ?? [];
+        $rawInput = $this->request->getJSON(true) ?? [];
+        $input = [
+            'peer_reviewer_1' => strtolower(trim((string) ($rawInput['peer_reviewer_1'] ?? ''))),
+            'peer_reviewer_2' => strtolower(trim((string) ($rawInput['peer_reviewer_2'] ?? ''))),
+            'peer_reviewer_3' => strtolower(trim((string) ($rawInput['peer_reviewer_3'] ?? ''))),
+        ];
 
         $rules = [
             'peer_reviewer_1' => 'required|valid_email',
@@ -342,9 +347,16 @@ class PengajuanController extends BaseController
             ]);
         }
 
-        $ownEmail = strtolower((string) session()->get('email'));
+        $otpService = new \App\Libraries\OtpService();
+        $ownEmail   = strtolower(trim((string) session()->get('email')));
         foreach (['peer_reviewer_1', 'peer_reviewer_2', 'peer_reviewer_3'] as $field) {
-            if (strtolower($input[$field]) === $ownEmail) {
+            if (! $otpService->isAllowedDomain($input[$field])) {
+                return $this->response->setStatusCode(422)->setJSON([
+                    'success' => false,
+                    'errors'  => [$field => 'Email rekan sejawat harus menggunakan email student kampus (@student.pradita.ac.id).'],
+                ]);
+            }
+            if ($input[$field] === $ownEmail) {
                 return $this->response->setStatusCode(422)->setJSON([
                     'success' => false,
                     'errors'  => [$field => 'Tidak boleh memakai email sendiri.'],
@@ -496,12 +508,39 @@ class PengajuanController extends BaseController
             ]);
         }
 
-        $errors = [];
-        // === SEMENTARA: cek IPK/SKPI saat submit dinonaktifkan (aktif kembali 30-01) ===
-        // if (! (new IpkModel())->where('sub_id', $submission['sub_id'])->first()
-        //     || ! (new SkpiModel())->where('sub_id', $submission['sub_id'])->first()) {
-        //     $errors[] = 'Data IPK/SKPI belum lengkap.';
-        // }
+        $errors   = [];
+        $formData = json_decode((string) ($submission['form_data'] ?? '{}'), true);
+        if (! is_array($formData)) {
+            $formData = [];
+        }
+
+        $hasPrestasi   = $formData['hasPrestasi'] ?? '';
+        $hasOrganisasi = $formData['hasOrganisasi'] ?? '';
+        $hasBahasa     = $formData['hasBahasa'] ?? '';
+
+        if (! in_array($hasPrestasi, ['ya', 'tidak'], true)) {
+            $errors[] = 'Pilihan kategori Prestasi wajib diisi.';
+        }
+        if (! in_array($hasOrganisasi, ['ya', 'tidak'], true)) {
+            $errors[] = 'Pilihan kategori Organisasi wajib diisi.';
+        }
+        if (! in_array($hasBahasa, ['ya', 'tidak'], true)) {
+            $errors[] = 'Pilihan kategori Bahasa Asing wajib diisi.';
+        }
+
+        if ($hasPrestasi !== 'ya' && $hasOrganisasi !== 'ya' && $hasBahasa !== 'ya') {
+            $errors[] = 'Minimal satu kategori (Prestasi, Organisasi, atau Bahasa Asing) harus diajukan.';
+        }
+
+        if ($hasPrestasi === 'ya' && ! $pres) {
+            $errors[] = 'Dokumen Prestasi wajib diunggah.';
+        }
+        if ($hasOrganisasi === 'ya' && ! $org) {
+            $errors[] = 'Dokumen Organisasi wajib diunggah.';
+        }
+        if ($hasBahasa === 'ya' && ! $bah) {
+            $errors[] = 'Dokumen Bahasa Asing wajib diunggah.';
+        }
 
         if ($errors) {
             return $this->response->setStatusCode(422)->setJSON([
@@ -1219,7 +1258,7 @@ class PengajuanController extends BaseController
     {
         $db = \Config\Database::connect();
         $rows = $db->table('submission s')
-            ->select('s.*, u.name, u.induk, u.year, u.email, sr.total_score, sr.pv_result, sr.pres_result, sr.org_result, sr.bah_result')
+            ->select('s.*, u.name, u.induk, u.year, u.email, sr.total_score, sr.pv_result, sr.ipk_result, sr.skpi_result, sr.pres_result, sr.org_result, sr.bah_result')
             ->join('users u', 'u.user_id = s.user_id')
             ->join('score_result sr', 'sr.sub_id = s.sub_id', 'left')
             ->whereIn('s.status', ['top3', 'ranked', 'pending_reviewed'])
@@ -1290,7 +1329,7 @@ class PengajuanController extends BaseController
                 'nim'            => $row['induk'],
                 'prodi'          => 'S1 Informatika',
                 'angkatan'       => $row['year'],
-                'tahap1'         => (float) (($row['pres_result'] ?? 0) + ($row['org_result'] ?? 0) + ($row['bah_result'] ?? 0)),
+                'tahap1'         => (float) (($row['ipk_result'] ?? 0) + ($row['skpi_result'] ?? 0) + ($row['pres_result'] ?? 0) + ($row['org_result'] ?? 0) + ($row['bah_result'] ?? 0)),
                 'pv_result'      => $row['pv_result'] !== null ? (float) $row['pv_result'] : null,
                 'peers'          => $peersCount,
                 'lecturers'      => $lecturerCount,

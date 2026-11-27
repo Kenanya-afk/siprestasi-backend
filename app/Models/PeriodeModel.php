@@ -12,11 +12,27 @@ class PeriodeModel extends Model
     protected $useTimestamps = false;
     protected $allowedFields = ['tahun_ajaran', 'tanggal_mulai', 'tanggal_selesai', 'is_closed', 'created_at'];
 
+    public function isFinalPublished(int $periodeId): bool
+    {
+        return is_file(WRITEPATH . "final_published_{$periodeId}.flag");
+    }
+
+    public function setFinalPublished(int $periodeId, bool $published): void
+    {
+        $path = WRITEPATH . "final_published_{$periodeId}.flag";
+        if ($published) {
+            file_put_contents($path, date('c'));
+        } elseif (is_file($path)) {
+            @unlink($path);
+        }
+    }
+
     public function getCurrent(): ?array
     {
         $row = $this->orderBy('periode_id', 'DESC')->first();
         if ($row) {
             $row['is_closed'] = in_array($row['is_closed'], [true, 't', '1', 1], true);
+            $row['is_final_published'] = $this->isFinalPublished((int) $row['periode_id']);
         }
         return $row;
     }

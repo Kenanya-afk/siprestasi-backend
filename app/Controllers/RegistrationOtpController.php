@@ -76,17 +76,13 @@ class RegistrationOtpController extends BaseController
 
         $ttlMinutes = intdiv(OtpService::OTP_TTL, 60);
 
-        // Kirim email di background agar HTTP response instan (tidak terhambat koneksi SMTP Gmail 5 detik)
-        $sparkPath = escapeshellarg(ROOTPATH . 'spark');
-        $argEmail  = escapeshellarg($email);
-        $argOtp    = escapeshellarg($issued['otp']);
-        $argTtl    = escapeshellarg((string) $ttlMinutes);
-        $cmd       = "php {$sparkPath} mail:otp {$argEmail} {$argOtp} {$argTtl}";
-
-        if (strtoupper(substr(PHP_OS, 0, 3)) === 'WIN') {
-            pclose(popen("start /B " . $cmd . " > nul 2>&1", 'r'));
-        } else {
-            exec($cmd . ' > /dev/null 2>&1 &');
+        // Kirim langsung via SMTP agar kompatibel dengan shared hosting (Hostinger memblokir exec/popen).
+        if (! (new OtpMailer())->sendRegistrationOtp($email, $issued['otp'], $ttlMinutes)) {
+            $otp->discard($email);
+            return $this->response->setStatusCode(500)->setJSON([
+                'success' => false,
+                'message' => 'Gagal mengirim email kode verifikasi. Silakan coba lagi sebentar.',
+            ]);
         }
 
         // Hanya untuk development tanpa SMTP: set otp.logToLog = true di .env.

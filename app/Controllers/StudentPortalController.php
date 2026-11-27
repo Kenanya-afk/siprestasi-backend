@@ -14,12 +14,53 @@ class StudentPortalController extends BaseController
             return $this->response->setStatusCode(401)->setJSON(['success' => false, 'message' => 'Akun tidak tersedia. Silakan masuk kembali.']);
         }
         $submission = (new SubmissionModel())->findActiveByUser((int) session('user_id'));
+        $master = (new MasterDataModel())->findLatestByInduk($user['induk']);
         $db = db_connect();
         $documents = [];
         foreach (['ipk', 'skpi', 'prestasi', 'organisasi', 'bahasa'] as $table) {
             $documents[$table] = $submission ? $db->table($table)->where('sub_id', $submission['sub_id'])->get()->getRowArray() : null;
         }
         $score = $submission ? $db->table('score_result')->where('sub_id', $submission['sub_id'])->get()->getRowArray() : null;
+
+        if ($submission && $master) {
+            $subId = (int) $submission['sub_id'];
+            $ipkModel = new \App\Models\IpkModel();
+            $skpiModel = new \App\Models\SkpiModel();
+            $needRecalc = false;
+
+            $curIpk = $documents['ipk'];
+            if (! $curIpk || (float) $curIpk['ipk_nilai'] !== (float) $master['ipk']) {
+                $ipkData = ['sub_id' => $subId, 'ipk_nilai' => $master['ipk'], 'ipk_score' => $ipkModel->convertIpkScore((float) $master['ipk'])];
+                if ($curIpk) {
+                    $ipkModel->update($curIpk['ipk_id'], $ipkData);
+                } else {
+                    $ipkModel->insert($ipkData);
+                }
+                $documents['ipk'] = $db->table('ipk')->where('sub_id', $subId)->get()->getRowArray();
+                $needRecalc = true;
+            }
+
+            $curSkpi = $documents['skpi'];
+            if (! $curSkpi || (int) $curSkpi['skpi_nilai'] !== (int) $master['skpi']) {
+                $skpiData = ['sub_id' => $subId, 'skpi_nilai' => $master['skpi'], 'skpi_score' => $skpiModel->convertSkpiScore((int) $master['skpi'])];
+                if ($curSkpi) {
+                    $skpiModel->update($curSkpi['skpi_id'], $skpiData);
+                } else {
+                    $skpiModel->insert($skpiData);
+                }
+                $documents['skpi'] = $db->table('skpi')->where('sub_id', $subId)->get()->getRowArray();
+                $needRecalc = true;
+            }
+
+            if ($needRecalc || ($score && (float) $score['ipk_result'] === 0.0 && (float) $master['ipk'] > 0)) {
+                $oldPv = $score['pv_result'] ?? null;
+                (new \App\Models\ScoreResultModel())->calculateAllResults($subId);
+                if ($oldPv !== null) {
+                    (new \App\Models\ScoreResultModel())->applyPvResult($subId, (int) round((float) $oldPv / 0.15));
+                }
+                $score = $db->table('score_result')->where('sub_id', $subId)->get()->getRowArray();
+            }
+        }
         // Reviewer tokens and individual scores must never leave this endpoint.
         $reviewers = $submission ? $db->table('pv_responses')->select('reviewer,role,status')->where('sub_id', $submission['sub_id'])->get()->getResultArray() : [];
         $lecturers = [];
@@ -38,11 +79,51 @@ class StudentPortalController extends BaseController
                 ->where('(s.reviewed_by IS NOT NULL OR s.status IN (\'top3\', \'pending_reviewed\', \'ranked\'))', null, false)
                 ->where('sr.total_score >', $score['total_score'])->countAllResults();
         }
+        $finalistsByCohort = [];
+        if ($period && !empty($period['is_closed'])) {
+            $finRows = $db->table('submission s')
+                ->select('s.sub_id, s.user_id, u.name, u.induk, u.year, sr.total_score, sr.pv_result, sr.ipk_result, sr.skpi_result, sr.pres_result, sr.org_result, sr.bah_result')
+                ->join('users u', 'u.user_id = s.user_id')
+                ->join('score_result sr', 'sr.sub_id = s.sub_id', 'left')
+                ->whereIn('s.status', ['top3', 'ranked', 'pending_reviewed'])
+                ->where('u.deleted_at', null)
+                ->orderBy('u.year', 'ASC')
+                ->orderBy('sr.total_score', 'DESC')
+                ->get()
+                ->getResultArray();
+
+            $cohortRanks = [];
+            foreach ($finRows as $fr) {
+                $yr = (string) ($fr['year'] ?? '');
+                $cohortRanks[$yr] = ($cohortRanks[$yr] ?? 0) + 1;
+                if ($cohortRanks[$yr] > 3) {
+                    continue;
+                }
+                $t1 = (float) (($fr['ipk_result'] ?? 0) + ($fr['skpi_result'] ?? 0) + ($fr['pres_result'] ?? 0) + ($fr['org_result'] ?? 0) + ($fr['bah_result'] ?? 0));
+                $pv = $fr['pv_result'] !== null ? (float) $fr['pv_result'] : null;
+                $isCurrent = ((int) $fr['user_id'] === (int) session('user_id'));
+
+                $finalistsByCohort[$yr][] = [
+                    'name'              => $fr['name'],
+                    'nim'               => $fr['induk'],
+                    'angkatan'          => $yr,
+                    'rank'              => $cohortRanks[$yr],
+                    'finalScore'        => $pv !== null ? (float) ($fr['total_score'] ?? ($t1 + $pv)) : $t1,
+                    'tahap1Score'       => $t1,
+                    'praditaValueScore' => $pv,
+                    'isCurrentStudent'  => $isCurrent,
+                    'photoUrl'          => $isCurrent ? ($user['picture_url'] ?? null) : null,
+                ];
+            }
+        }
+
         return $this->response->setJSON(['success' => true, 'data' => [
             'user' => $user, 'submission' => $submission, 'documents' => $documents,
-            'master' => (new MasterDataModel())->findLatestByInduk($user['induk']),
+            'master' => $master,
             'score' => $score, 'rank' => $rank, 'reviewers' => $reviewers,
             'lecturers' => $lecturers, 'period' => $period,
+            'finalists' => $finalistsByCohort[(string) $user['year']] ?? [],
+            'finalistsByCohort' => $finalistsByCohort,
         ]]);
     }
 
@@ -83,6 +164,52 @@ class StudentPortalController extends BaseController
             }
         }
         $model->update($submission['sub_id'], ['form_data' => json_encode($form)]);
+
+        // BUG-03 fix: sinkronkan kategori dokumen & hitung ulang skor jika mahasiswa mengubah kategori tanpa upload ulang file
+        $orgLevels = [
+            'internasional' => 'internasional', 'nasional' => 'nasional',
+            'provinsi' => 'provinsi', 'kabupaten-kota' => 'kabupaten',
+            'kecamatan' => 'kecamatan', 'kampus' => 'kampus', 'lokal' => 'kampus', 'sekolah' => 'sekolah',
+        ];
+        $orgRoles = [
+            'ketua' => 'ketua', 'wakil' => 'wakil', 'wakil-ketua' => 'wakil',
+            'anggota_aktif' => 'anggota_aktif', 'anggota' => 'anggota_aktif',
+            'sekretaris' => 'anggota_aktif', 'bendahara' => 'anggota_aktif',
+            'koordinator-divisi' => 'anggota_aktif', 'koordinator' => 'anggota_aktif',
+        ];
+        $normOrg = ($orgLevels[$form['tingkatOrganisasi'] ?? ''] ?? '') . '_' . ($orgRoles[$form['jabatan'] ?? ''] ?? '');
+
+        $catSyncMap = [
+            'prestasi'   => ['model' => \App\Models\PrestasiModel::class, 'prefix' => 'pres', 'cat' => $form['tingkatPrestasi'] ?? ''],
+            'organisasi' => ['model' => \App\Models\OrganisasiModel::class, 'prefix' => 'org', 'cat' => $normOrg],
+            'bahasa'     => ['model' => \App\Models\BahasaModel::class, 'prefix' => 'bah', 'cat' => $form['tingkatSertifikat'] ?? ''],
+        ];
+
+        $db = db_connect();
+        $recalcScore = false;
+        foreach ($catSyncMap as $table => $cfg) {
+            $doc = $db->table($table)->where('sub_id', $submission['sub_id'])->get()->getRowArray();
+            if (! $doc) {
+                continue;
+            }
+            $prefix = $cfg['prefix'];
+            $canEditDoc = $submission['status'] === 'draft' || ($doc[$prefix . '_status'] ?? '') === 'revisi';
+            $newCat = trim((string) $cfg['cat']);
+            $modelClass = $cfg['model'];
+
+            if ($canEditDoc && $newCat !== '' && $newCat !== ($doc[$prefix . '_cat'] ?? '') && isset($modelClass::SCORES[$newCat])) {
+                $db->table($table)->where($prefix . '_id', $doc[$prefix . '_id'])->update([
+                    $prefix . '_cat'   => $newCat,
+                    $prefix . '_score' => $modelClass::SCORES[$newCat],
+                ]);
+                $recalcScore = true;
+            }
+        }
+
+        if ($recalcScore) {
+            (new \App\Models\ScoreResultModel())->calculateAllResults((int) $submission['sub_id']);
+        }
+
         return $this->response->setJSON(['success' => true]);
     }
 

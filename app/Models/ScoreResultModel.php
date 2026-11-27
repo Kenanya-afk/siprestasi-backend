@@ -14,14 +14,12 @@ class ScoreResultModel extends Model
         'status', 'calculated_at',
     ];
 
-    // === SEMENTARA: IPK & SKPI dinonaktifkan dari penilaian (aktif kembali 30-01) ===
-    // Bobot asli: IPK=0.30, SKPI=0.20, Pres=0.20, Org=0.10, Bah=0.05
-    // Sementara:  IPK=0.00, SKPI=0.00, Pres=0.50, Org=0.30, Bah=0.20
-    private const WEIGHT_IPK  = 0.00; // NONAKTIF SEMENTARA
-    private const WEIGHT_PRES = 0.50; // dinaikkan sementara
-    private const WEIGHT_SKPI = 0.00; // NONAKTIF SEMENTARA
-    private const WEIGHT_ORG  = 0.30; // dinaikkan sementara
-    private const WEIGHT_BAH  = 0.20; // dinaikkan sementara
+    // Bobot resmi Tahap 1: IPK=0.30, SKPI=0.20, Pres=0.20, Org=0.10, Bah=0.05 (Total 0.85 + PV 0.15 = 1.00)
+    private const WEIGHT_IPK  = 0.30;
+    private const WEIGHT_PRES = 0.20;
+    private const WEIGHT_SKPI = 0.20;
+    private const WEIGHT_ORG  = 0.10;
+    private const WEIGHT_BAH  = 0.05;
 
     public function calculateAllResults(int $subId): array
     {

@@ -25,6 +25,7 @@ $routes->get('master-data/template', 'MasterDataController::template', ['filter'
 $routes->post('periode', 'PeriodeController::create', ['filter' => 'auth:admin,superadmin']);
 $routes->post('periode/open', 'PeriodeController::open', ['filter' => 'auth:admin,superadmin']);
 $routes->post('periode/close', 'PeriodeController::close', ['filter' => 'auth:admin,superadmin']);
+$routes->post('periode/publish-final', 'PeriodeController::publishFinal', ['filter' => 'auth:admin,superadmin']);
 $routes->get('periode/current', 'PeriodeController::current', ['filter' => 'auth']);
 $routes->put('pengajuan/(:num)/lecturer-reviewers', 'PengajuanController::setLecturerReviewers/$1', ['filter' => 'auth:admin,superadmin']);
 $routes->post('pv-questionnaire', 'PvQuestionnaireController::create', ['filter' => 'auth:admin,superadmin']);
