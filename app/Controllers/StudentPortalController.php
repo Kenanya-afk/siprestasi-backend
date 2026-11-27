@@ -72,30 +72,59 @@ class StudentPortalController extends BaseController
         $stage1Rank = null;
         $finalRank = null;
         if ($submission && $score && (!empty($period['is_closed']) || in_array($submission['status'], ['top3', 'pending_reviewed', 'ranked'])) && $submission['status'] !== 'draft') {
-            $myStage1Score = (float) (($score['ipk_result'] ?? 0) + ($score['skpi_result'] ?? 0) + ($score['pres_result'] ?? 0) + ($score['org_result'] ?? 0) + ($score['bah_result'] ?? 0));
-            $stage1Rank = 1 + $db->table('score_result sr')->join('submission s', 's.sub_id = sr.sub_id')
-                ->join('users u', 'u.user_id = s.user_id')->where('u.year', $user['year'])
+            $stage1Rows = $db->table('score_result sr')
+                ->select('s.sub_id, (COALESCE(sr.ipk_result,0)+COALESCE(sr.skpi_result,0)+COALESCE(sr.pres_result,0)+COALESCE(sr.org_result,0)+COALESCE(sr.bah_result,0)) as tahap1_score', false)
+                ->join('submission s', 's.sub_id = sr.sub_id')
+                ->join('users u', 'u.user_id = s.user_id')
+                ->where('u.year', $user['year'])
                 ->where('u.deleted_at', null)
                 ->where('s.status !=', 'ditolak')
                 ->where('s.rejection_notes', null)
                 ->where('(s.reviewed_by IS NOT NULL OR s.status IN (\'top3\', \'pending_reviewed\', \'ranked\'))', null, false)
-                ->where('(COALESCE(sr.ipk_result,0)+COALESCE(sr.skpi_result,0)+COALESCE(sr.pres_result,0)+COALESCE(sr.org_result,0)+COALESCE(sr.bah_result,0)) >', $myStage1Score, false)
-                ->countAllResults();
+                ->orderBy('tahap1_score', 'DESC')
+                ->orderBy('COALESCE(sr.ipk_result, 0)', 'DESC', false)
+                ->orderBy('COALESCE(sr.skpi_result, 0)', 'DESC', false)
+                ->orderBy('COALESCE(s.submitted_at, s.created_at)', 'ASC', false)
+                ->orderBy('s.sub_id', 'ASC')
+                ->get()
+                ->getResultArray();
+
+            foreach ($stage1Rows as $idx => $sRow) {
+                if ((int) $sRow['sub_id'] === (int) $submission['sub_id']) {
+                    $stage1Rank = $idx + 1;
+                    break;
+                }
+            }
 
             if (!empty($period['is_final_published']) && $score['pv_result'] !== null) {
-                $finalRank = 1 + $db->table('score_result sr')->join('submission s', 's.sub_id = sr.sub_id')
-                    ->join('users u', 'u.user_id = s.user_id')->where('u.year', $user['year'])
+                $finalRows = $db->table('score_result sr')
+                    ->select('s.sub_id, (COALESCE(sr.ipk_result,0)+COALESCE(sr.skpi_result,0)+COALESCE(sr.pres_result,0)+COALESCE(sr.org_result,0)+COALESCE(sr.bah_result,0)) as tahap1_score', false)
+                    ->join('submission s', 's.sub_id = sr.sub_id')
+                    ->join('users u', 'u.user_id = s.user_id')
+                    ->where('u.year', $user['year'])
                     ->where('u.deleted_at', null)
                     ->whereIn('s.status', ['top3', 'pending_reviewed', 'ranked'])
                     ->where('sr.pv_result IS NOT NULL', null, false)
-                    ->where('sr.total_score >', $score['total_score'])
-                    ->countAllResults();
+                    ->orderBy('sr.total_score', 'DESC')
+                    ->orderBy('tahap1_score', 'DESC')
+                    ->orderBy('COALESCE(sr.ipk_result, 0)', 'DESC', false)
+                    ->orderBy('COALESCE(s.submitted_at, s.created_at)', 'ASC', false)
+                    ->orderBy('s.sub_id', 'ASC')
+                    ->get()
+                    ->getResultArray();
+
+                foreach ($finalRows as $idx => $fRow) {
+                    if ((int) $fRow['sub_id'] === (int) $submission['sub_id']) {
+                        $finalRank = $idx + 1;
+                        break;
+                    }
+                }
             }
         }
         $finalistsByCohort = [];
         if ($period && !empty($period['is_closed']) && !empty($period['is_final_published'])) {
             $finRows = $db->table('submission s')
-                ->select('s.sub_id, s.user_id, u.name, u.induk, u.year, sr.total_score, sr.pv_result, sr.ipk_result, sr.skpi_result, sr.pres_result, sr.org_result, sr.bah_result')
+                ->select('s.sub_id, s.user_id, u.name, u.induk, u.year, sr.total_score, sr.pv_result, sr.ipk_result, sr.skpi_result, sr.pres_result, sr.org_result, sr.bah_result, (COALESCE(sr.ipk_result,0)+COALESCE(sr.skpi_result,0)+COALESCE(sr.pres_result,0)+COALESCE(sr.org_result,0)+COALESCE(sr.bah_result,0)) as tahap1_score', false)
                 ->join('users u', 'u.user_id = s.user_id')
                 ->join('score_result sr', 'sr.sub_id = s.sub_id', 'left')
                 ->whereIn('s.status', ['top3', 'ranked', 'pending_reviewed'])
@@ -103,6 +132,10 @@ class StudentPortalController extends BaseController
                 ->where('sr.pv_result IS NOT NULL', null, false)
                 ->orderBy('u.year', 'ASC')
                 ->orderBy('sr.total_score', 'DESC')
+                ->orderBy('tahap1_score', 'DESC')
+                ->orderBy('COALESCE(sr.ipk_result, 0)', 'DESC', false)
+                ->orderBy('COALESCE(s.submitted_at, s.created_at)', 'ASC', false)
+                ->orderBy('s.sub_id', 'ASC')
                 ->get()
                 ->getResultArray();
 
@@ -174,7 +207,10 @@ class StudentPortalController extends BaseController
             ];
             foreach ($groups as $table => [$prefix, $keys]) {
                 $doc = db_connect()->table($table)->where('sub_id', $submission['sub_id'])->get()->getRowArray();
-                if (($doc[$prefix . '_status'] ?? '') !== 'revisi') {
+                $docStatus = $doc[$prefix . '_status'] ?? '';
+                $isEditableRevision = $docStatus === 'revisi'
+                    || ($docStatus === 'pending' && !empty($submission['rejection_notes']));
+                if (! $isEditableRevision) {
                     foreach ($keys as $key) $form[$key] = $existing[$key] ?? '';
                 }
             }
@@ -209,7 +245,9 @@ class StudentPortalController extends BaseController
                 continue;
             }
             $prefix = $cfg['prefix'];
-            $canEditDoc = $submission['status'] === 'draft' || ($doc[$prefix . '_status'] ?? '') === 'revisi';
+            $canEditDoc = $submission['status'] === 'draft'
+                || ($doc[$prefix . '_status'] ?? '') === 'revisi'
+                || (($doc[$prefix . '_status'] ?? '') === 'pending' && !empty($submission['rejection_notes']));
             $newCat = trim((string) $cfg['cat']);
             $modelClass = $cfg['model'];
 
@@ -237,13 +275,17 @@ class StudentPortalController extends BaseController
         if ($period && !empty($period['is_closed']) && !empty($period['is_final_published'])) {
             $db = db_connect();
             $rows = $db->table('submission s')
-                ->select('s.sub_id, u.name, u.induk, u.year, sr.total_score, sr.pv_result')
+                ->select('s.sub_id, u.name, u.induk, u.year, sr.total_score, sr.pv_result, (COALESCE(sr.ipk_result,0)+COALESCE(sr.skpi_result,0)+COALESCE(sr.pres_result,0)+COALESCE(sr.org_result,0)+COALESCE(sr.bah_result,0)) as tahap1_score', false)
                 ->join('users u', 'u.user_id = s.user_id')
                 ->join('score_result sr', 'sr.sub_id = s.sub_id')
                 ->whereIn('s.status', ['top3', 'ranked', 'pending_reviewed'])
                 ->where('u.deleted_at', null)
                 ->where('sr.pv_result IS NOT NULL', null, false)
                 ->orderBy('sr.total_score', 'DESC')
+                ->orderBy('tahap1_score', 'DESC')
+                ->orderBy('COALESCE(sr.ipk_result, 0)', 'DESC', false)
+                ->orderBy('COALESCE(s.submitted_at, s.created_at)', 'ASC', false)
+                ->orderBy('s.sub_id', 'ASC')
                 ->get()
                 ->getResultArray();
 

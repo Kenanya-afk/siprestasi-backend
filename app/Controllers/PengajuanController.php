@@ -246,7 +246,8 @@ class PengajuanController extends BaseController
         }
 
         $existingCheck = (new $modelClass())->where('sub_id', $submission['sub_id'])->first();
-        $sedangRevisi  = $existingCheck && $existingCheck[$prefix . '_status'] === 'revisi';
+        $curStatus     = $existingCheck[$prefix . '_status'] ?? '';
+        $sedangRevisi  = $existingCheck && ($curStatus === 'revisi' || ($curStatus === 'pending' && ! empty($submission['rejection_notes'])));
 
         if ($submission['status'] !== 'draft' && ! $sedangRevisi) {
             return $this->response->setStatusCode(403)->setJSON([
@@ -308,20 +309,7 @@ class PengajuanController extends BaseController
 
             (new ScoreResultModel())->calculateAllResults((int) $submission['sub_id']);
 
-            $pres = $db->table('prestasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
-            $org  = $db->table('organisasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
-            $bah  = $db->table('bahasa')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
-
-            $stillHasRevisi = ($pres && $pres['pres_status'] === 'revisi')
-                || ($org && $org['org_status'] === 'revisi')
-                || ($bah && $bah['bah_status'] === 'revisi');
-
-            if (! $stillHasRevisi && ! empty($submission['rejection_notes'])) {
-                (new SubmissionModel())->update($submission['sub_id'], [
-                    'rejection_notes' => null,
-                    'reviewed_by'     => null,
-                    'updated_at'      => date('Y-m-d H:i:s'),
-                ]);
+            if (! empty($submission['rejection_notes'])) {
                 (new LogModel())->recordSystemLog($userId, "Mahasiswa mengunggah ulang dokumen revisi untuk pengajuan #{$submission['sub_id']}");
             }
 
@@ -526,8 +514,10 @@ class PengajuanController extends BaseController
                 'bahasa'     => ['bah', ['hasBahasa', 'bahasa', 'tingkatSertifikat', 'skor', 'tanggalTes', 'lembagaPenerbit', 'tanggalKedaluwarsa']],
             ];
             foreach ($groups as $table => [$prefix, $keys]) {
-                $doc = $existingDocs[$table] ?? null;
-                if (($doc[$prefix . '_status'] ?? '') !== 'revisi') {
+                $doc       = $existingDocs[$table] ?? null;
+                $docStatus = $doc[$prefix . '_status'] ?? '';
+                $editable  = $docStatus === 'revisi' || ($docStatus === 'pending' && ! empty($submission['rejection_notes']));
+                if (! $editable) {
                     foreach ($keys as $key) {
                         $form[$key] = $existingForm[$key] ?? '';
                     }
@@ -562,7 +552,8 @@ class PengajuanController extends BaseController
                 }
                 [$modelClass, $prefix] = $cfg;
                 $existingDoc  = $existingDocs[$catKey] ?? null;
-                $sedangRevisi = $existingDoc && ($existingDoc[$prefix . '_status'] ?? '') === 'revisi';
+                $docStatus    = $existingDoc[$prefix . '_status'] ?? '';
+                $sedangRevisi = $existingDoc && ($docStatus === 'revisi' || ($docStatus === 'pending' && ! empty($submission['rejection_notes'])));
                 if ($submission['status'] !== 'draft' && ! $sedangRevisi) {
                     return $this->response->setStatusCode(403)->setJSON([
                         'success' => false,
@@ -674,12 +665,16 @@ class PengajuanController extends BaseController
                     $oldFilesToUnlink[] = WRITEPATH . 'uploads/' . $up['folder'] . '/' . basename((string) $existing[$fileField]);
                 }
 
+                $nextDocStatus = (! $shouldSubmit && $submission['status'] !== 'draft' && (($existing[$prefix . '_status'] ?? '') === 'revisi' || ! empty($submission['rejection_notes'])))
+                    ? 'revisi'
+                    : 'pending';
+
                 $rowData = [
                     'sub_id'             => $submission['sub_id'],
                     $prefix . '_cat'     => $up['cat'],
                     $prefix . '_score'   => 0,
                     $fileField           => $up['fileName'],
-                    $prefix . '_status'  => 'pending',
+                    $prefix . '_status'  => $nextDocStatus,
                     'catatan'            => null,
                 ];
 
@@ -736,7 +731,10 @@ class PengajuanController extends BaseController
                 if (! $doc) {
                     continue;
                 }
-                $canEditDoc = $submission['status'] === 'draft' || ($doc[$prefix . '_status'] ?? '') === 'revisi';
+                $docStatus  = $doc[$prefix . '_status'] ?? '';
+                $canEditDoc = $submission['status'] === 'draft'
+                    || $docStatus === 'revisi'
+                    || ($docStatus === 'pending' && ! empty($submission['rejection_notes']));
                 $newCat     = trim((string) $newCat);
                 if ($canEditDoc && $newCat !== '' && $newCat !== ($doc[$prefix . '_cat'] ?? '') && isset($modelClass::SCORES[$newCat])) {
                     $db->table($table)->where($prefix . '_id', $doc[$prefix . '_id'])->update([
@@ -765,22 +763,9 @@ class PengajuanController extends BaseController
                 ]);
                 (new LogModel())->recordLog($submission['sub_id'], $userId, 'submitted');
             } else {
-                $pres = $db->table('prestasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
-                $org  = $db->table('organisasi')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
-                $bah  = $db->table('bahasa')->where('sub_id', $submission['sub_id'])->get()->getRowArray();
-
-                $stillHasRevisi = ($pres && ($pres['pres_status'] ?? '') === 'revisi')
-                    || ($org && ($org['org_status'] ?? '') === 'revisi')
-                    || ($bah && ($bah['bah_status'] ?? '') === 'revisi');
-
-                if (! $stillHasRevisi && ! empty($submission['rejection_notes'])) {
-                    $submissionModel->update($submission['sub_id'], [
-                        'rejection_notes' => null,
-                        'reviewed_by'     => null,
-                        'updated_at'      => date('Y-m-d H:i:s'),
-                    ]);
-                    (new LogModel())->recordSystemLog($userId, "Mahasiswa mengunggah ulang dokumen revisi untuk pengajuan #{$submission['sub_id']}");
-                }
+                $submissionModel->update($submission['sub_id'], [
+                    'updated_at' => date('Y-m-d H:i:s'),
+                ]);
             }
 
             (new ScoreResultModel())->calculateAllResults((int) $submission['sub_id']);
@@ -1166,9 +1151,9 @@ class PengajuanController extends BaseController
 
         $db = \Config\Database::connect();
 
-        // Hanya tampilkan mahasiswa yang sudah disetujui (diverifikasi) oleh Admin
+        // Hanya tampilkan mahasiswa yang sudah disetujui (diverifikasi) oleh Admin dengan tie-breaker resmi Tahap 1
         $rows = $db->table('score_result sr')
-            ->select('sr.sub_id, sr.total_score, sr.status, s.status as sub_status, s.reviewed_by, s.rejection_notes, u.name, u.induk, u.year')
+            ->select('sr.sub_id, sr.total_score, sr.ipk_result, sr.skpi_result, sr.status, s.status as sub_status, s.reviewed_by, s.rejection_notes, s.submitted_at, s.created_at, u.name, u.induk, u.year, (COALESCE(sr.ipk_result,0)+COALESCE(sr.skpi_result,0)+COALESCE(sr.pres_result,0)+COALESCE(sr.org_result,0)+COALESCE(sr.bah_result,0)) as tahap1_score', false)
             ->join('submission s', 's.sub_id = sr.sub_id')
             ->join('users u', 'u.user_id = s.user_id')
             ->where('u.year', $angkatan)
@@ -1177,7 +1162,11 @@ class PengajuanController extends BaseController
             ->where('s.status !=', 'draft')
             ->where('s.rejection_notes', null)
             ->where('(s.reviewed_by IS NOT NULL OR s.status IN (\'top3\', \'pending_reviewed\', \'ranked\'))', null, false)
-            ->orderBy('sr.total_score', 'DESC')
+            ->orderBy('tahap1_score', 'DESC')
+            ->orderBy('COALESCE(sr.ipk_result, 0)', 'DESC', false)
+            ->orderBy('COALESCE(sr.skpi_result, 0)', 'DESC', false)
+            ->orderBy('COALESCE(s.submitted_at, s.created_at)', 'ASC', false)
+            ->orderBy('s.sub_id', 'ASC')
             ->get()
             ->getResultArray();
 
@@ -1816,13 +1805,17 @@ class PengajuanController extends BaseController
     {
         $db = \Config\Database::connect();
         $rows = $db->table('submission s')
-            ->select('s.*, u.name, u.induk, u.year, u.email, sr.total_score, sr.pv_result, sr.ipk_result, sr.skpi_result, sr.pres_result, sr.org_result, sr.bah_result')
+            ->select('s.*, u.name, u.induk, u.year, u.email, sr.total_score, sr.pv_result, sr.ipk_result, sr.skpi_result, sr.pres_result, sr.org_result, sr.bah_result, (COALESCE(sr.ipk_result,0)+COALESCE(sr.skpi_result,0)+COALESCE(sr.pres_result,0)+COALESCE(sr.org_result,0)+COALESCE(sr.bah_result,0)) as tahap1_score', false)
             ->join('users u', 'u.user_id = s.user_id')
             ->join('score_result sr', 'sr.sub_id = s.sub_id', 'left')
             ->whereIn('s.status', ['top3', 'ranked', 'pending_reviewed'])
             ->where('u.deleted_at', null)
             ->orderBy('u.year', 'ASC')
             ->orderBy('sr.total_score', 'DESC')
+            ->orderBy('tahap1_score', 'DESC')
+            ->orderBy('COALESCE(sr.ipk_result, 0)', 'DESC', false)
+            ->orderBy('COALESCE(s.submitted_at, s.created_at)', 'ASC', false)
+            ->orderBy('s.sub_id', 'ASC')
             ->get()
             ->getResultArray();
 
@@ -1887,7 +1880,9 @@ class PengajuanController extends BaseController
                 'nim'            => $row['induk'],
                 'prodi'          => 'S1 Informatika',
                 'angkatan'       => $row['year'],
-                'tahap1'         => (float) (($row['ipk_result'] ?? 0) + ($row['skpi_result'] ?? 0) + ($row['pres_result'] ?? 0) + ($row['org_result'] ?? 0) + ($row['bah_result'] ?? 0)),
+                'tahap1'         => (float) $row['tahap1_score'],
+                'ipk_result'     => (float) ($row['ipk_result'] ?? 0),
+                'submitted_at'   => $row['submitted_at'] ?: ($row['created_at'] ?? ''),
                 'pv_result'      => $row['pv_result'] !== null ? (float) $row['pv_result'] : null,
                 'peers'          => $peersCount,
                 'lecturers'      => $lecturerCount,

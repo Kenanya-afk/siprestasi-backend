@@ -152,7 +152,7 @@ class PeriodeModel extends Model
             }
 
             $candidates = $db->table('submission s')
-                ->select('s.sub_id, s.status, s.reviewed_by, s.rejection_notes, u.user_id, u.name, u.induk, u.email, u.year, sr.total_score, (COALESCE(sr.ipk_result,0)+COALESCE(sr.skpi_result,0)+COALESCE(sr.pres_result,0)+COALESCE(sr.org_result,0)+COALESCE(sr.bah_result,0)) as tahap1_score')
+                ->select('s.sub_id, s.status, s.reviewed_by, s.rejection_notes, u.user_id, u.name, u.induk, u.email, u.year, sr.total_score, (COALESCE(sr.ipk_result,0)+COALESCE(sr.skpi_result,0)+COALESCE(sr.pres_result,0)+COALESCE(sr.org_result,0)+COALESCE(sr.bah_result,0)) as tahap1_score', false)
                 ->join('users u', 'u.user_id = s.user_id')
                 ->join('score_result sr', 'sr.sub_id = s.sub_id', 'left')
                 ->where('u.year', $year)
@@ -160,7 +160,10 @@ class PeriodeModel extends Model
                 ->where('s.rejection_notes', null)
                 ->whereIn('s.status', ['submitted', 'top3', 'pending_reviewed', 'ranked'])
                 ->orderBy('tahap1_score', 'DESC')
-                ->orderBy('s.submitted_at', 'ASC')
+                ->orderBy('COALESCE(sr.ipk_result, 0)', 'DESC', false)
+                ->orderBy('COALESCE(sr.skpi_result, 0)', 'DESC', false)
+                ->orderBy('COALESCE(s.submitted_at, s.created_at)', 'ASC', false)
+                ->orderBy('s.sub_id', 'ASC')
                 ->get()
                 ->getResultArray();
 
