@@ -1498,6 +1498,47 @@ class PengajuanController extends BaseController
             'bahasa'     => $db->table('bahasa')->where('sub_id', $subId)->get()->getRowArray(),
         ];
 
+        $master = (new MasterDataModel())->findLatestByInduk((string) $row['induk']);
+        if ($master) {
+            $ipkModel   = new IpkModel();
+            $skpiModel  = new SkpiModel();
+            $needRecalc = false;
+
+            $curIpk = $docs['ipk'];
+            if (! $curIpk || (float) $curIpk['ipk_nilai'] !== (float) $master['ipk']) {
+                $ipkData = ['sub_id' => $subId, 'ipk_nilai' => $master['ipk'], 'ipk_score' => $ipkModel->convertIpkScore((float) $master['ipk'])];
+                if ($curIpk) {
+                    $ipkModel->update($curIpk['ipk_id'], $ipkData);
+                } else {
+                    $ipkModel->insert($ipkData);
+                }
+                $docs['ipk'] = $db->table('ipk')->where('sub_id', $subId)->get()->getRowArray();
+                $needRecalc  = true;
+            }
+
+            $curSkpi = $docs['skpi'];
+            if (! $curSkpi || (int) $curSkpi['skpi_nilai'] !== (int) $master['skpi']) {
+                $skpiData = ['sub_id' => $subId, 'skpi_nilai' => $master['skpi'], 'skpi_score' => $skpiModel->convertSkpiScore((int) $master['skpi'])];
+                if ($curSkpi) {
+                    $skpiModel->update($curSkpi['skpi_id'], $skpiData);
+                } else {
+                    $skpiModel->insert($skpiData);
+                }
+                $docs['skpi'] = $db->table('skpi')->where('sub_id', $subId)->get()->getRowArray();
+                $needRecalc   = true;
+            }
+
+            if ($needRecalc || ((float) ($row['ipk_result'] ?? 0) === 0.0 && (float) $master['ipk'] > 0)) {
+                (new ScoreResultModel())->calculateAllResults($subId);
+                $freshSr = $db->table('score_result')->where('sub_id', $subId)->get()->getRowArray();
+                if ($freshSr) {
+                    foreach (['ipk_result', 'skpi_result', 'pres_result', 'org_result', 'bah_result', 'pv_result', 'total_score'] as $k) {
+                        $row[$k] = $freshSr[$k];
+                    }
+                }
+            }
+        }
+
         foreach (['prestasi', 'organisasi', 'bahasa'] as $cat) {
             $prefix = ['prestasi' => 'pres', 'organisasi' => 'org', 'bahasa' => 'bah'][$cat];
             if ($docs[$cat] && ! empty($docs[$cat][$prefix . '_file'])) {
@@ -1551,6 +1592,13 @@ class PengajuanController extends BaseController
                 'notes'              => $row['rejection_notes'] ?? null,
                 'submitted_at'       => $row['submitted_at'],
                 'form_data'    => $formData,
+                'master'       => $master,
+                'ipk'          => ($master && $master['ipk'] !== null)
+                    ? (float) $master['ipk']
+                    : (($docs['ipk'] && (float) ($docs['ipk']['ipk_nilai'] ?? 0) > 0) ? (float) $docs['ipk']['ipk_nilai'] : null),
+                'skpi'         => ($master && $master['skpi'] !== null)
+                    ? (int) $master['skpi']
+                    : (($docs['skpi'] && (int) ($docs['skpi']['skpi_nilai'] ?? 0) > 0) ? (int) $docs['skpi']['skpi_nilai'] : null),
                 'documents'    => $docs,
                 'score'        => [
                     'ipk'         => $row['ipk_result'],
